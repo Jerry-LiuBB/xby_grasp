@@ -8,8 +8,7 @@ try:
     from detectron2 import model_zoo
     from detectron2.engine import DefaultPredictor
     from detectron2.config import get_cfg
-    from detectron2.utils.visualizer import Visualizer
-    from detectron2.data import MetadataCatalog
+    from detectron2.data import MetadataCatalog, DatasetCatalog
     DETECTRON2_AVAILABLE = True
 except ImportError:
     DETECTRON2_AVAILABLE = False
@@ -29,13 +28,25 @@ class ObjectDetector:
             raise ImportError("Detectron2 is not installed. Please install detectron2 first.")
 
         cfg = get_cfg()
-        cfg.merge_from_file(model_zoo.get_config_file(DETECTRON2_CONFIG["model_name"]))
-        cfg.MODEL.WEIGHTS = model_zoo.get_checkpoint_url(DETECTRON2_CONFIG["model_name"])
+        cfg.merge_from_file(model_zoo.get_config_file(DETECTRON2_CONFIG["base_model"]))
+
+        cfg.MODEL.ROI_HEADS.NUM_CLASSES = DETECTRON2_CONFIG["num_classes"]
         cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = DETECTRON2_CONFIG["confidence_threshold"]
         cfg.MODEL.DEVICE = DETECTRON2_CONFIG["device"]
 
+        if DETECTRON2_CONFIG["use_custom_model"]:
+            custom_model_path = DETECTRON2_CONFIG["custom_model_path"]
+            if os.path.exists(custom_model_path):
+                cfg.MODEL.WEIGHTS = custom_model_path
+            else:
+                print(f"Custom model not found at {custom_model_path}, using pretrained model")
+                cfg.MODEL.WEIGHTS = model_zoo.get_checkpoint_url(DETECTRON2_CONFIG["base_model"])
+        else:
+            cfg.MODEL.WEIGHTS = model_zoo.get_checkpoint_url(DETECTRON2_CONFIG["base_model"])
+
         self.predictor = DefaultPredictor(cfg)
-        self.metadata = MetadataCatalog.get(cfg.DATASETS.TRAIN[0])
+        self.metadata = MetadataCatalog.get("custom_dataset")
+        self.metadata.thing_classes = DETECTRON2_CONFIG["class_names"]
         self._initialized = True
         return True
 
@@ -53,8 +64,9 @@ class ObjectDetector:
         best_idx = None
         best_score = float("-inf")
 
+        target_class_id = DETECTRON2_CONFIG["target_class_id"]
         for i, (cls, score) in enumerate(zip(pred_classes, scores)):
-            if cls == DETECTRON2_CONFIG["target_class_id"] and score > best_score:
+            if cls == target_class_id and score > best_score:
                 best_score = score
                 best_idx = i
 
@@ -93,6 +105,8 @@ class ObjectDetector:
             "depth": depth_value,
             "score": float(best_score),
             "mask": mask,
+            "class_id": int(target_class_id),
+            "class_name": DETECTRON2_CONFIG["class_names"][target_class_id],
         }
 
         if mask is not None:
@@ -168,7 +182,8 @@ class ObjectDetector:
 
         depth = detection_result.get("depth", 0)
         score = detection_result.get("score", 0)
-        cv2.putText(image, f"Depth: {depth:.2f}m Score: {score:.2f}",
+        class_name = detection_result.get("class_name", "object")
+        cv2.putText(image, f"{class_name} Depth: {depth:.2f}m Score: {score:.2f}",
                     (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
 
         if "contour_center" in detection_result:

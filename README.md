@@ -1,12 +1,13 @@
 # 机械臂视觉抓取工程
 
-基于 Detectron2 深度学习目标检测的机械臂视觉抓取系统，使用 RealSense D435 深度相机进行物体识别，通过 RealMan 机械臂控制接口和夹爪接口实现物体抓取。
+基于 Detectron2 深度学习目标检测的机械臂视觉抓取系统，使用 RealSense D435 深度相机进行物体识别，通过 RealMan 机械臂控制接口和夹爪接口实现物体抓取。支持使用自定义数据集训练专属模型。
 
 ## 项目概述
 
 本工程实现以下功能：
 - 使用 RealSense D435 相机采集彩色图像和深度图像
 - 使用 Detectron2 Mask R-CNN 模型进行物体检测和实例分割
+- 支持自定义数据集训练专属检测模型
 - 通过深度信息计算物体的三维坐标
 - 基于检测结果估计物体位姿
 - 控制 RealMan 机械臂执行抓取动作
@@ -186,11 +187,29 @@ OBJECT_CONFIG = {
 #### Detectron2 配置
 ```python
 DETECTRON2_CONFIG = {
-    "model_name": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
+    "base_model": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
     "confidence_threshold": 0.7,   # 置信度阈值
-    "target_class": "bottle",      # 目标类别名称
-    "target_class_id": 39,         # 目标类别ID（COCO数据集）
     "device": "cuda",              # 运行设备（cuda/cpu）
+    "num_classes": 1,              # 类别数量（自定义训练时使用）
+    "class_names": ["target_object"],  # 类别名称
+    "target_class_id": 0,          # 目标类别ID
+    "custom_model_path": "models/model_final.pth",  # 自定义模型路径
+    "use_custom_model": True,      # 是否使用自定义模型
+}
+```
+
+#### 训练配置
+```python
+TRAIN_CONFIG = {
+    "dataset_dir": "dataset",      # 数据集目录
+    "output_dir": "models",        # 模型输出目录
+    "num_workers": 4,              # 数据加载线程数
+    "batch_size": 2,               # 批处理大小
+    "learning_rate": 0.00025,      # 学习率
+    "num_epochs": 50,              # 训练轮数
+    "eval_period": 5,              # 评估间隔（轮数）
+    "checkpoint_period": 5,        # 保存间隔（轮数）
+    "pretrained_weights": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",  # 预训练权重
 }
 ```
 
@@ -213,7 +232,7 @@ python main.py
 程序启动后会自动执行以下流程：
 
 1. **初始化相机** - 启动 RealSense 相机并配置参数
-2. **初始化检测器** - 加载 Detectron2 模型
+2. **初始化检测器** - 加载自定义训练模型或预训练模型
 3. **连接机器人** - 建立与机械臂控制器的 TCP 连接
 4. **连接夹爪** - 建立与末端夹爪的通信
 5. **物体检测** - 实时检测目标物体
@@ -234,6 +253,119 @@ python main.py
 7. Return to Home        - 返回初始位置
 ```
 
+## 自定义模型训练
+
+### 整体流程
+
+```
+1. 数据采集        - 使用相机采集物体图像
+2. 数据标注        - 使用标注工具标注物体位置和掩膜
+3. 模型训练        - 使用 Detectron2 训练专属模型
+4. 模型评估        - 评估训练结果
+5. 部署使用        - 将训练好的模型用于抓取
+```
+
+### 1. 数据采集
+
+#### 使用相机采集（推荐）
+
+```bash
+python tools/label_tool.py --mode collect
+```
+
+按 `s` 键保存图像，按 `q` 键退出。采集的图像会保存到 `dataset/images/` 目录。
+
+#### 手动准备
+
+将物体图像放入 `dataset/images/` 目录，建议采集 100-200 张不同角度、不同光照条件下的物体图像。
+
+### 2. 数据标注
+
+```bash
+python tools/label_tool.py --mode label
+```
+
+标注工具使用说明：
+
+| 操作 | 说明 |
+|------|------|
+| 左键拖拽 | 绘制 bounding box |
+| 右键点击 | 绘制分割掩膜（可选） |
+| n | 下一张图像 |
+| p | 上一张图像 |
+| d | 删除最后一个标注 |
+| c | 清除掩膜 |
+| s | 保存当前标注 |
+| q | 退出并保存 |
+
+标注数据会保存为 COCO 格式的 JSON 文件：`dataset/train.json`
+
+### 3. 数据集准备
+
+#### 数据集结构
+
+```
+dataset/
+├── images/           # 图像文件
+│   ├── image_0001.jpg
+│   ├── image_0002.jpg
+│   └── ...
+├── masks/            # 掩膜文件（可选）
+│   ├── image_0001_mask.png
+│   └── ...
+├── train.json        # 训练集标注
+└── val.json          # 验证集标注
+```
+
+#### 划分训练集和验证集
+
+将标注好的图像按 8:2 比例划分为训练集和验证集，分别保存为 `train.json` 和 `val.json`。
+
+### 4. 模型训练
+
+```bash
+python vision/train.py --mode train
+```
+
+训练参数说明：
+- 预训练模型：使用 COCO 预训练的 Mask R-CNN R50 FPN
+- 学习率：0.00025
+- 批大小：2
+- 训练轮数：50
+
+训练过程中会在 `models/` 目录保存模型权重和训练日志。
+
+### 5. 模型评估
+
+```bash
+python vision/train.py --mode eval
+```
+
+评估指标包括：
+- mAP（mean Average Precision）
+- AP50、AP75 等不同 IoU 阈值下的精度
+
+### 6. 单图推理测试
+
+```bash
+python vision/train.py --mode infer --image-path test.jpg
+```
+
+测试训练好的模型在单张图像上的检测效果。
+
+### 7. 部署模型
+
+训练完成后，模型权重会保存到 `models/model_final.pth`。系统会自动加载该模型进行检测。
+
+如果需要使用其他模型，修改配置：
+
+```python
+DETECTRON2_CONFIG = {
+    "custom_model_path": "path/to/your/model.pth",
+    "use_custom_model": True,
+}
+```
+
 ## 代码结构
 
 ```
@@ -247,7 +379,12 @@ lora_grasp/
 ├── gripper/
 │   └── gripper.py             # 夹爪控制接口
 ├── vision/
-│   └── object_detection.py    # Detectron2物体检测
+│   ├── object_detection.py    # Detectron2物体检测
+│   └── train.py               # 模型训练脚本
+├── dataset/
+│   └── custom_dataset.py      # 自定义数据集管理
+├── tools/
+│   └── label_tool.py          # 数据标注工具
 ├── utils/
 │   └── coordinate_transform.py # 坐标转换工具
 ├── main.py                    # 主程序
@@ -258,7 +395,7 @@ lora_grasp/
 ### 各模块功能
 
 #### config/config.py
-管理所有配置参数，包括机器人、相机、夹爪、标定、物体尺寸、检测模型等配置。
+管理所有配置参数，包括机器人、相机、夹爪、标定、物体尺寸、检测模型、训练参数等配置。
 
 #### camera/realsense_camera.py
 封装 RealSense D435 相机操作，提供：
@@ -283,9 +420,29 @@ lora_grasp/
 #### vision/object_detection.py
 基于 Detectron2 的物体检测模块：
 - Mask R-CNN 模型加载和推理
+- 支持自定义训练模型
 - 目标物体检测和实例分割
 - 物体位姿估计（位置和姿态）
 - 检测结果可视化
+
+#### vision/train.py
+模型训练脚本：
+- 自定义数据集注册
+- Detectron2 训练流程封装
+- 模型评估和推理测试
+
+#### dataset/custom_dataset.py
+自定义数据集管理：
+- 数据集创建和管理
+- COCO 格式转换
+- 数据集完整性检查
+
+#### tools/label_tool.py
+数据标注工具：
+- 相机图像采集
+- Bounding box 标注
+- 分割掩膜标注
+- COCO 格式保存
 
 #### utils/coordinate_transform.py
 坐标转换工具：
@@ -403,6 +560,29 @@ lora_grasp/
 - 降低图像分辨率
 - 使用 CPU 模式（设置 `device: "cpu"`）
 - 关闭其他占用 GPU 资源的程序
+- 减小 batch_size
+
+### 训练相关问题
+
+**问题**：训练时找不到数据集
+**解决方案**：
+- 确保 `dataset/train.json` 和 `dataset/val.json` 存在
+- 检查图像路径是否正确
+- 运行 `python -c "from dataset.custom_dataset import CustomDataset; CustomDataset().check_dataset_integrity()"` 检查数据集完整性
+
+**问题**：训练 loss 不下降
+**解决方案**：
+- 增加训练数据量（建议至少 100 张）
+- 调整学习率（尝试增大或减小）
+- 检查标注质量
+- 增加训练轮数
+
+**问题**：模型评估 mAP 低
+**解决方案**：
+- 增加训练数据量和多样性
+- 优化标注质量
+- 调整模型参数
+- 使用数据增强
 
 ### 物体检测失败
 
@@ -411,7 +591,8 @@ lora_grasp/
 - 降低置信度阈值（`confidence_threshold`）
 - 确保目标物体在相机视野内
 - 检查光照条件，避免过暗或过亮
-- 确认目标类别 ID 正确（当前为 bottle，ID=39）
+- 确认自定义模型已正确训练和加载
+- 增加训练数据
 
 ### 抓取位置不准确
 
@@ -421,6 +602,7 @@ lora_grasp/
 - 检查相机内参是否准确
 - 调整 `grip_offset_z` 参数
 - 验证深度测量是否准确
+- 优化物体检测精度
 
 ## 注意事项
 
@@ -429,6 +611,8 @@ lora_grasp/
 3. **标定准确性**：手眼标定结果直接影响抓取精度
 4. **环境光照**：保持稳定的光照条件
 5. **网络稳定性**：确保与机械臂的网络连接稳定
+6. **数据质量**：训练数据的质量直接影响模型检测精度
+7. **标注规范**：标注时尽量准确，确保 bounding box 完整包围物体
 
 ## 技术支持
 
@@ -437,6 +621,7 @@ lora_grasp/
 - Python 版本
 - 错误日志信息
 - 硬件连接方式
+- 训练数据量和标注情况
 
 ## 许可证
 

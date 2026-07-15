@@ -56,11 +56,26 @@ GRASP_CONFIG = {
 }
 
 DETECTRON2_CONFIG = {
-    "model_name": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
+    "base_model": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
     "confidence_threshold": 0.7,
-    "target_class": "bottle",
-    "target_class_id": 39,
     "device": "cuda",
+    "num_classes": 1,
+    "class_names": ["target_object"],
+    "target_class_id": 0,
+    "custom_model_path": os.path.join(PROJECT_ROOT, "models", "model_final.pth"),
+    "use_custom_model": True,
+}
+
+TRAIN_CONFIG = {
+    "dataset_dir": os.path.join(PROJECT_ROOT, "dataset"),
+    "output_dir": os.path.join(PROJECT_ROOT, "models"),
+    "num_workers": 4,
+    "batch_size": 2,
+    "learning_rate": 0.00025,
+    "num_epochs": 50,
+    "eval_period": 5,
+    "checkpoint_period": 5,
+    "pretrained_weights": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
 }
 
 DEBUG_CONFIG = {
