@@ -5,8 +5,10 @@ from typing import Any, Dict, Optional
 from .manual_motion import (
     merge_mode_config,
     validate_manual_joint_command,
+    validate_manual_motion_allowed,
     validate_mode_switch,
 )
+from .module_config import ModuleConfig
 
 
 class MockRecognitionRuntime:
@@ -14,11 +16,13 @@ class MockRecognitionRuntime:
 
     def __init__(self, mode_config: Optional[Dict[str, Any]] = None) -> None:
         self.mode_config = merge_mode_config(mode_config)
+        self.module_config = ModuleConfig()
         self.system_state = "idle"
         self.operation_mode = self.mode_config["default_mode"]
         self.current_task_id: Optional[str] = None
         self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
         self.last_manual_motion: Optional[Dict[str, Any]] = None
+        self.light_state = {"online": False, "state": "mock", "on": False, "brightness": 0}
         self._lock = threading.RLock()
         self.started_at = time.monotonic()
 
@@ -59,13 +63,9 @@ class MockRecognitionRuntime:
         values to RealManRobot.movej. Keeping validation here makes the mock
         service useful for frontend and MQTT integration tests.
         """
-        if self.operation_mode != "manual":
-            return {
-                "accepted": False,
-                "code": "mode_mismatch",
-                "mode": self.operation_mode,
-                "message": "manual joint commands require manual mode",
-            }
+        error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
+        if error:
+            return error
 
         command, error = validate_manual_joint_command(
             joints, speed, joint_unit, blend_radius, self.mode_config
@@ -88,6 +88,43 @@ class MockRecognitionRuntime:
             "joint_unit": command["joint_unit"],
             "speed_percent": command["speed_percent"],
             "current_joints": list(self.current_joints),
+        }
+
+    def get_config(self) -> Dict[str, Any]:
+        return self.module_config.all()
+
+    def set_config(self, updates: Dict[str, Any]):
+        return self.module_config.apply(updates)
+
+    def light_control(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._apply_light(payload)
+
+    def _apply_light(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            return {"accepted": False, "code": "invalid_light_command", "message": "payload must be an object"}
+        max_brightness = int(self.module_config.get("light.max_brightness", 100))
+        if "brightness" in payload:
+            try:
+                brightness = int(payload["brightness"])
+            except (TypeError, ValueError):
+                return {"accepted": False, "code": "invalid_light_command", "message": "brightness must be an integer"}
+            if not 0 <= brightness <= max_brightness:
+                return {
+                    "accepted": False,
+                    "code": "invalid_light_command",
+                    "message": f"brightness must be between 0 and {max_brightness}",
+                }
+            self.light_state["brightness"] = brightness
+            self.light_state["on"] = brightness > 0
+        if "on" in payload:
+            if not isinstance(payload["on"], bool):
+                return {"accepted": False, "code": "invalid_light_command", "message": "on must be a boolean"}
+            self.light_state["on"] = payload["on"]
+        return {
+            "accepted": True,
+            "code": "ok",
+            "message": "light state updated",
+            "light": dict(self.light_state),
         }
 
     def control(self, command: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
@@ -149,7 +186,7 @@ class MockRecognitionRuntime:
                     "fps": 50,
                 },
                 "global_camera": {"online": False, "state": "mock"},
-                "light": {"online": False, "state": "mock", "brightness": 0},
+                "light": {"online": False, "state": "mock", "on": self.light_state["on"], "brightness": self.light_state["brightness"]},
                 "robot_arm": {
                     "online": False,
                     "initialized": False,

@@ -139,13 +139,27 @@ class TargetRecognitionMqttService:
             result = self.runtime.task_control(request.payload)
             self.publish(self.topics.task_result, response_envelope(request, result, message_type="event"), qos=1)
             self.publish_status(retain=True)
-        elif topic in {self.topics.config_get, self.topics.config_set, self.topics.light_control}:
+        elif topic == self.topics.config_get:
             payload = {
-                "accepted": False,
-                "code": "not_implemented",
-                "message": "handler is reserved for next integration step",
+                "accepted": True,
+                "code": "ok",
+                "config": self.runtime.get_config(),
             }
             self.publish(self.topics.config_response, response_envelope(request, payload), qos=1)
+        elif topic == self.topics.config_set:
+            updated, rejected = self.runtime.set_config(request.payload.get("config", {}))
+            payload = {
+                "accepted": not rejected,
+                "code": "ok" if not rejected else "invalid_config",
+                "updated": updated,
+                "rejected": rejected,
+                "config": self.runtime.get_config(),
+            }
+            self.publish(self.topics.config_response, response_envelope(request, payload), qos=1)
+        elif topic == self.topics.light_control:
+            payload = self.runtime.light_control(request.payload)
+            self.publish(self.topics.config_response, response_envelope(request, payload), qos=1)
+            self.publish_status(retain=True)
         else:
             payload = {
                 "accepted": False,

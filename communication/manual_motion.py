@@ -53,6 +53,29 @@ def validate_mode_switch(requested, current_mode, current_task_id, system_state,
     return mode, None
 
 
+def validate_manual_motion_allowed(operation_mode, system_state):
+    """Return an error payload if manual motion must be rejected right now.
+
+    Implements the safety constraint from the integration agreement: no motion
+    is allowed while the system is in emergency stop.
+    """
+    if operation_mode != "manual":
+        return {
+            "accepted": False,
+            "code": "mode_mismatch",
+            "mode": operation_mode,
+            "message": "manual joint commands require manual mode",
+        }
+    if system_state == "emergency_stop":
+        return {
+            "accepted": False,
+            "code": "emergency_stop",
+            "mode": operation_mode,
+            "message": "reset the system before manual motion",
+        }
+    return None
+
+
 def validate_manual_joint_command(joints, speed, joint_unit, blend_radius, mode_config):
     """Return (normalized_command, error_payload). Exactly one of the two is None."""
     joint_count = int(mode_config["manual_joint_count"])

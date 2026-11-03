@@ -5,8 +5,10 @@ from typing import Any, Dict, Optional
 from .manual_motion import (
     merge_mode_config,
     validate_manual_joint_command,
+    validate_manual_motion_allowed,
     validate_mode_switch,
 )
+from .module_config import ModuleConfig, validate_light_command
 
 try:
     from config.config import GRASP_CONFIG, MODE_CONFIG, OBJECT_CONFIG
@@ -24,6 +26,12 @@ class HardwareRecognitionRuntime:
     RealManRobot.movej. Heavy hardware dependencies (pyrealsense2, Detectron2,
     Robotic_Arm SDK) are imported lazily so this module can be imported safely
     on any machine.
+
+    The global camera (感知相机) and light device are optional injectables:
+    they are initialized when provided and reported as offline otherwise.
+    A global camera must implement `locate(color_image) -> {"position": {...},
+    "confidence": float} | None`; a light device must implement
+    `set_light(on: bool, brightness: int) -> bool`.
     """
 
     def __init__(
@@ -34,13 +42,17 @@ class HardwareRecognitionRuntime:
         gripper: Optional[Any] = None,
         detector: Optional[Any] = None,
         transform: Optional[Any] = None,
+        global_camera: Optional[Any] = None,
+        light_device: Optional[Any] = None,
     ) -> None:
         self.mode_config = merge_mode_config(mode_config or MODE_CONFIG)
+        self.module_config = ModuleConfig()
         self.operation_mode = self.mode_config["default_mode"]
         self.system_state = "offline"
         self.current_task_id: Optional[str] = None
         self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
         self.last_manual_motion: Optional[Dict[str, Any]] = None
+        self.light_state = {"online": False, "on": False, "brightness": 0}
         self._lock = threading.RLock()
         self.started_at = time.monotonic()
 
@@ -49,6 +61,8 @@ class HardwareRecognitionRuntime:
         self._gripper = gripper
         self._detector = detector
         self._transform = transform
+        self._global_camera = global_camera
+        self._light_device = light_device
         self._device_errors: Dict[str, str] = {}
         self._robot_connected = False
 
@@ -118,7 +132,8 @@ class HardwareRecognitionRuntime:
         return True
 
     def initialize(self) -> Dict[str, Any]:
-        """Connect robot, gripper, camera and load the detector."""
+        """Connect depth camera, robot, gripper, detector plus optional
+        global camera and light devices, per the integration agreement."""
         errors: Dict[str, str] = {}
         robot_ok = self._ensure_robot()
         if not robot_ok:
@@ -148,12 +163,25 @@ class HardwareRecognitionRuntime:
         if not detector_ok:
             errors["recognition"] = self._device_errors.get("recognition", "init failed")
 
+        if self._global_camera is not None:
+            self._device_errors.pop("global_camera", None)
+        else:
+            errors["global_camera"] = "global camera device not provided (multi-source fusion disabled)"
+
+        if self._light_device is not None:
+            self.light_state["online"] = True
+            self._device_errors.pop("light", None)
+        else:
+            errors["light"] = "light device not provided"
+
         self._device_errors = errors
         return {
             "robot_ok": robot_ok,
             "gripper_ok": gripper_ok,
             "camera_ok": camera_ok,
             "detector_ok": detector_ok,
+            "global_camera_ok": self._global_camera is not None,
+            "light_ok": self._light_device is not None,
             "errors": errors,
         }
 
@@ -168,6 +196,20 @@ class HardwareRecognitionRuntime:
                 "message": "send control initialize before running automatic tasks",
             }
         return None
+
+    def _deadline_ms(self, request: Dict[str, Any]) -> Optional[float]:
+        timeout = request.get("timeout_ms")
+        if timeout is None:
+            timeout = self.module_config.get("task.default_timeout_ms")
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError):
+            return None
+        return timeout if timeout > 0 else None
+
+    @staticmethod
+    def _deadline_exceeded(deadline_ms: Optional[float], started: float) -> bool:
+        return deadline_ms is not None and (time.monotonic() - started) * 1000.0 > deadline_ms
 
     # ------------------------------------------------------------------
     # mode switching and manual joint control
@@ -202,12 +244,15 @@ class HardwareRecognitionRuntime:
         blend_radius: Any = None,
         block: Any = True,
     ) -> Dict[str, Any]:
-        if self.operation_mode != "manual":
+        error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
+        if error:
+            return error
+        if "robot_arm" in self._device_errors:
             return {
                 "accepted": False,
-                "code": "mode_mismatch",
+                "code": "robot_fault",
                 "mode": self.operation_mode,
-                "message": "manual joint commands require manual mode",
+                "message": self._device_errors["robot_arm"],
             }
 
         command, error = validate_manual_joint_command(
@@ -337,6 +382,46 @@ class HardwareRecognitionRuntime:
         }
 
     # ------------------------------------------------------------------
+    # config and light interfaces
+    # ------------------------------------------------------------------
+    def get_config(self) -> Dict[str, Any]:
+        return self.module_config.all()
+
+    def set_config(self, updates: Dict[str, Any]):
+        return self.module_config.apply(updates)
+
+    def light_control(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        max_brightness = int(self.module_config.get("light.max_brightness", 100))
+        error, changes = validate_light_command(payload, max_brightness)
+        if error:
+            return error
+
+        if self._light_device is not None:
+            on = changes.get("on", self.light_state["on"])
+            brightness = changes.get("brightness", self.light_state["brightness"])
+            try:
+                ok = self._light_device.set_light(on, brightness)
+            except Exception as exc:
+                return {"accepted": False, "code": "light_device_error", "message": str(exc)}
+            if not ok:
+                return {"accepted": False, "code": "light_device_error", "message": "light device rejected the command"}
+            self.light_state.update({"online": True, "on": on, "brightness": brightness})
+        else:
+            # No physical light device wired yet: keep and report the requested
+            # state so the frontend can validate its control path.
+            self.light_state.update(changes)
+            self.light_state.setdefault("on", False)
+            self.light_state.setdefault("brightness", 0)
+            self.light_state["online"] = False
+
+        return {
+            "accepted": True,
+            "code": "ok",
+            "message": "light state updated",
+            "light": dict(self.light_state),
+        }
+
+    # ------------------------------------------------------------------
     # status
     # ------------------------------------------------------------------
     def status(self) -> Dict[str, Any]:
@@ -370,6 +455,16 @@ class HardwareRecognitionRuntime:
                     "online": self._camera is not None,
                     "state": "ready" if self._camera is not None else "offline",
                 },
+                "global_camera": {
+                    "online": self._global_camera is not None,
+                    "state": "ready" if self._global_camera is not None else "offline",
+                },
+                "light": {
+                    "online": self._light_device is not None,
+                    "state": "ready" if self._light_device is not None else "offline",
+                    "on": self.light_state["on"],
+                    "brightness": self.light_state["brightness"],
+                },
                 "robot_arm": {
                     "online": self._robot_connected,
                     "initialized": self._robot_connected,
@@ -387,10 +482,13 @@ class HardwareRecognitionRuntime:
                 "recognition": {
                     "state": "ready" if self._detector is not None else "offline",
                     "model": "mask_rcnn",
-                    "confidence_threshold": 0.7,
+                    "confidence_threshold": self.module_config.get("recognition.min_confidence"),
                 },
                 "localization": {"state": "ready" if self._transform is not None else "offline"},
-                "fusion": {"state": "offline", "sources": ["depth_camera"]},
+                "fusion": {
+                    "state": "ready" if self._global_camera is not None else "degraded",
+                    "sources": ["global_camera", "depth_camera"] if self._global_camera is not None else ["depth_camera"],
+                },
             },
             "device_errors": dict(self._device_errors),
         }
@@ -415,25 +513,32 @@ class HardwareRecognitionRuntime:
         if not_ready:
             return not_ready
 
-        self.current_task_id = task_id
+        deadline_ms = self._deadline_ms(request)
         started = time.monotonic()
+        self.current_task_id = task_id
         try:
             color_image, depth_image, _ = self._camera.get_frames()
             if color_image is None or depth_image is None:
                 return self._task_failed(task_id, task_type, started, "camera_error", "failed to get camera frames")
 
-            result = self._detector.detect_object(color_image, depth_image)
+            if self._deadline_exceeded(deadline_ms, started):
+                return self._task_timeout(task_id, task_type, started)
+
+            min_confidence = float(self.module_config.get("recognition.min_confidence"))
+            requested_min = float((request.get("recognition") or {}).get("min_confidence", min_confidence))
+            result, search_steps = self._detect_with_search(color_image, depth_image)
             if not result.get("detected"):
                 return self._task_failed(task_id, task_type, started, "target_not_found", "no target detected")
 
-            min_confidence = float((request.get("recognition") or {}).get("min_confidence", 0.0))
-            if result.get("score", 1.0) < min_confidence:
+            if result.get("score", 1.0) < requested_min:
                 return self._task_failed(task_id, task_type, started, "confidence_low", "target confidence below threshold")
 
             center = result.get("contour_center", result["center"])
             robot_point = self._transform.pixel_to_robot(center[0], center[1], result["depth"])
             if robot_point is None:
                 return self._task_failed(task_id, task_type, started, "localization_failed", "pixel to robot transform failed")
+
+            fusion_sources, global_position = self._global_locate(color_image)
 
             return {
                 "task_id": task_id,
@@ -444,6 +549,7 @@ class HardwareRecognitionRuntime:
                 "recognition_result": {
                     "detected": True,
                     "target_count": 1,
+                    "search_steps": search_steps,
                     "targets": [
                         {
                             "target_id": "obj-001",
@@ -458,9 +564,10 @@ class HardwareRecognitionRuntime:
                 "location_result": {
                     "coordinate_frame": "robot_base",
                     "position": {"x": robot_point[0], "y": robot_point[1], "z": robot_point[2], "unit": "m"},
+                    "global_position": global_position,
                     "depth_m": result.get("depth"),
                     "confidence": result.get("score"),
-                    "fusion_sources": ["depth_camera"],
+                    "fusion_sources": fusion_sources,
                 },
                 "failure_reason": None,
             }
@@ -486,14 +593,18 @@ class HardwareRecognitionRuntime:
         if not_ready:
             return not_ready
 
-        self.current_task_id = task_id
+        deadline_ms = self._deadline_ms(request)
         started = time.monotonic()
+        self.current_task_id = task_id
         try:
             color_image, depth_image, _ = self._camera.get_frames()
             if color_image is None or depth_image is None:
                 return self._task_failed(task_id, task_type, started, "camera_error", "failed to get camera frames")
 
-            result = self._detector.detect_object(color_image, depth_image)
+            if self._deadline_exceeded(deadline_ms, started):
+                return self._task_timeout(task_id, task_type, started)
+
+            result, search_steps = self._detect_with_search(color_image, depth_image)
             if not result.get("detected"):
                 return self._task_failed(task_id, task_type, started, "target_not_found", "no target detected")
 
@@ -513,10 +624,10 @@ class HardwareRecognitionRuntime:
 
             target_pose = [robot_point[0], robot_point[1], robot_point[2], *orientation]
             grasp_params = request.get("grasp") or {}
-            approach_offset = float(grasp_params.get("approach_offset_m", GRASP_CONFIG.get("approach_offset", 0.15)))
-            lift_offset = float(grasp_params.get("lift_offset_m", GRASP_CONFIG.get("lift_offset", 0.20)))
-            move_speed = int(grasp_params.get("move_speed_percent", 30))
-            grasp_speed = int(grasp_params.get("grasp_speed_percent", 20))
+            approach_offset = float(grasp_params.get("approach_offset_m", self.module_config.get("grasp.approach_offset_m")))
+            lift_offset = float(grasp_params.get("lift_offset_m", self.module_config.get("grasp.lift_offset_m")))
+            move_speed = int(grasp_params.get("move_speed_percent", self.module_config.get("grasp.move_speed_percent")))
+            grasp_speed = int(grasp_params.get("grasp_speed_percent", self.module_config.get("grasp.grasp_speed_percent")))
 
             approach_pose = self._transform.apply_offset(target_pose, offset_z=approach_offset)
             grasp_pose = self._transform.apply_offset(target_pose, offset_z=OBJECT_CONFIG.get("grip_offset_z", 0.10))
@@ -525,15 +636,21 @@ class HardwareRecognitionRuntime:
             self._gripper.open()
             time.sleep(1)
 
+            if self._deadline_exceeded(deadline_ms, started):
+                return self._task_timeout(task_id, task_type, started)
             if not self._robot.movel(approach_pose, v=move_speed):
                 return self._motion_failed(task_id, task_type, started, "move_to_approach_failed")
 
+            if self._deadline_exceeded(deadline_ms, started):
+                return self._task_timeout(task_id, task_type, started)
             if not self._robot.movel(grasp_pose, v=grasp_speed):
                 return self._motion_failed(task_id, task_type, started, "move_to_grasp_failed")
 
             gripper_ok = self._gripper.close()
             time.sleep(2)
 
+            if self._deadline_exceeded(deadline_ms, started):
+                return self._task_timeout(task_id, task_type, started)
             if not self._robot.movel(lift_pose, v=move_speed):
                 return self._motion_failed(task_id, task_type, started, "lift_failed")
 
@@ -543,7 +660,7 @@ class HardwareRecognitionRuntime:
                 "status": "completed",
                 "success": True,
                 "duration_ms": int((time.monotonic() - started) * 1000),
-                "recognition_result": {"detected": True, "target_count": 1},
+                "recognition_result": {"detected": True, "target_count": 1, "search_steps": search_steps},
                 "location_result": {
                     "coordinate_frame": "robot_base",
                     "position": {"x": robot_point[0], "y": robot_point[1], "z": robot_point[2], "unit": "m"},
@@ -570,6 +687,71 @@ class HardwareRecognitionRuntime:
         finally:
             self.current_task_id = None
 
+    # ------------------------------------------------------------------
+    # search strategy (航向偏差自主适应) and multi-source fusion hooks
+    # ------------------------------------------------------------------
+    def _detect_with_search(self, color_image, depth_image):
+        """Detect the target; on failure rotate the yaw joint ±step to search.
+
+        Returns (detection_result, search_steps_used).
+        """
+        result = self._detector.detect_object(color_image, depth_image)
+        if result.get("detected"):
+            return result, 0
+
+        if not self.module_config.get("recognition.search_enabled"):
+            return result, 0
+        if not self._robot_connected:
+            return result, 0
+
+        step_deg = float(self.module_config.get("recognition.search_step_deg"))
+        max_steps = int(self.module_config.get("recognition.search_max_steps"))
+        yaw_index = int(self.module_config.get("recognition.search_yaw_joint_index"))
+        joint_count = len(self.current_joints)
+        if not 0 <= yaw_index < joint_count:
+            return result, 0
+
+        try:
+            base_joints = self._robot.get_current_joint() or list(self.current_joints)
+        except Exception:
+            return result, 0
+
+        used = 0
+        for step in range(1, max_steps + 1):
+            for direction in (1, -1):
+                target = [float(value) for value in base_joints[:joint_count]]
+                target[yaw_index] = target[yaw_index] + direction * step * step_deg
+                if not self._robot.movej(target, v=10, r=0, block=1):
+                    continue
+                used += 1
+                color_image, depth_image, _ = self._camera.get_frames()
+                if color_image is None or depth_image is None:
+                    continue
+                result = self._detector.detect_object(color_image, depth_image)
+                if result.get("detected"):
+                    return result, used
+        return result, used
+
+    def _global_locate(self, color_image):
+        """Query the global camera (感知相机) if available.
+
+        Returns (fusion_sources, global_position_or_None). The injected global
+        camera must implement locate(color_image) -> {"position": {"x","y","z"},
+        "confidence": float} | None.
+        """
+        if self._global_camera is None:
+            return ["depth_camera"], None
+        try:
+            result = self._global_camera.locate(color_image)
+        except Exception:
+            return ["depth_camera"], None
+        if not result or not result.get("position"):
+            return ["depth_camera"], None
+        return ["global_camera", "depth_camera"], {
+            "position": result["position"],
+            "confidence": result.get("confidence"),
+        }
+
     def _task_failed(
         self,
         task_id: Optional[str],
@@ -587,6 +769,9 @@ class HardwareRecognitionRuntime:
             "failure_reason": reason,
             "message": message,
         }
+
+    def _task_timeout(self, task_id: Optional[str], task_type: str, started: float) -> Dict[str, Any]:
+        return self._task_failed(task_id, task_type, started, "task_timeout", "task exceeded its time budget")
 
     def _motion_failed(self, task_id: str, task_type: str, started: float, reason: str) -> Dict[str, Any]:
         return self._task_failed(task_id, task_type, started, reason, reason)
