@@ -1,172 +1,184 @@
-import json
-import socket
-import time
+from typing import Any, Dict, List, Optional, Tuple
+
 from config.config import ROBOT_CONFIG
+
+try:
+    from Robotic_Arm.rm_robot_interface import RoboticArm, rm_thread_mode_e
+except ImportError as exc:  # pragma: no cover - depends on vendor SDK installation
+    RoboticArm = None
+    rm_thread_mode_e = None
+    SDK_IMPORT_ERROR = exc
+else:
+    SDK_IMPORT_ERROR = None
 
 
 class RealManRobot:
+    """Adapter for the official RealMan Python SDK.
+
+    The rest of the project uses poses as [x, y, z, rx, ry, rz], where position is
+    meters and orientation is radians. This matches the SDK Cartesian APIs.
+    """
+
     def __init__(self):
         self.host = ROBOT_CONFIG["host"]
         self.port = ROBOT_CONFIG["port"]
-        self.timeout = ROBOT_CONFIG["timeout"]
-        self.socket = None
+        self.timeout_ms = int(ROBOT_CONFIG.get("sdk_timeout_ms", ROBOT_CONFIG.get("timeout", 10) * 1000))
+        self.default_speed = ROBOT_CONFIG["default_speed"]
+        self.default_blend_radius = ROBOT_CONFIG["default_blend_radius"]
+        self.default_block = int(ROBOT_CONFIG.get("default_block", 1))
+        self.log_level = int(ROBOT_CONFIG.get("sdk_log_level", 3))
+        self.run_mode = ROBOT_CONFIG.get("run_mode")
+        self.joint_unit = ROBOT_CONFIG.get("joint_unit", "deg")
+        self.arm = None
+        self.handle = None
         self._connected = False
 
     def connect(self):
+        if RoboticArm is None:
+            print(f"RealMan Python SDK is not installed: {SDK_IMPORT_ERROR}")
+            print("Install it with: pip install Robotic_Arm")
+            return False
+
         try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(self.timeout)
-            self.socket.connect((self.host, self.port))
+            self.arm = RoboticArm(rm_thread_mode_e.RM_TRIPLE_MODE_E)
+            try:
+                self.handle = self.arm.rm_create_robot_arm(self.host, self.port, self.log_level)
+            except TypeError:
+                self.handle = self.arm.rm_create_robot_arm(self.host, self.port)
+            if self.handle is None or getattr(self.handle, "id", -1) < 0:
+                print("Failed to create RealMan robot arm handle")
+                self.arm = None
+                self.handle = None
+                return False
+
+            if hasattr(self.arm, "rm_set_timeout"):
+                self.arm.rm_set_timeout(self.timeout_ms)
+            if self.run_mode is not None and hasattr(self.arm, "rm_set_arm_run_mode"):
+                ret = self.arm.rm_set_arm_run_mode(int(self.run_mode))
+                if ret != 0:
+                    print(f"Failed to set robot run mode, SDK return code: {ret}")
+                    self.disconnect()
+                    return False
+
             self._connected = True
+            print(f"Connected to RealMan robot arm, handle id: {self.handle.id}")
             return True
         except Exception as e:
-            print(f"Failed to connect to robot: {e}")
+            print(f"Failed to connect to robot with RealMan SDK: {e}")
+            self.disconnect()
             return False
 
     def disconnect(self):
-        if self.socket:
-            self.socket.close()
-            self.socket = None
+        if self.arm is not None:
+            try:
+                ret = self.arm.rm_delete_robot_arm()
+                if ret is not None and ret != 0:
+                    print(f"Failed to delete RealMan robot arm handle, SDK return code: {ret}")
+            except Exception as e:
+                print(f"Failed to disconnect robot: {e}")
+        self.arm = None
+        self.handle = None
         self._connected = False
 
-    def _send_command(self, command):
-        if not self._connected:
-            raise RuntimeError("Robot not connected")
+    def movej_p(self, pose, v=None, r=None, trajectory_connect=0, block=None):
+        self._ensure_connected()
+        pose = self._normalize_pose(pose)
+        v, r, block = self._motion_args(v, r, block)
+        ret = self.arm.rm_movej_p(pose, int(v), int(r), int(trajectory_connect), int(block))
+        return self._sdk_ok(ret, "rm_movej_p")
 
-        try:
-            json_str = json.dumps(command) + "\n"
-            self.socket.sendall(json_str.encode("utf-8"))
+    def movel(self, pose, v=None, r=None, trajectory_connect=0, block=None):
+        self._ensure_connected()
+        pose = self._normalize_pose(pose)
+        v, r, block = self._motion_args(v, r, block)
+        ret = self.arm.rm_movel(pose, int(v), int(r), int(trajectory_connect), int(block))
+        return self._sdk_ok(ret, "rm_movel")
 
-            response = b""
-            while True:
-                chunk = self.socket.recv(1024)
-                if not chunk:
-                    break
-                response += chunk
-                if b"\n" in response:
-                    break
-
-            if response:
-                return json.loads(response.decode("utf-8").strip())
-            return None
-        except Exception as e:
-            print(f"Failed to send command: {e}")
-            return None
-
-    def movej_p(self, pose, v=None, r=None, trajectory_connect=0):
-        if v is None:
-            v = ROBOT_CONFIG["default_speed"]
-        if r is None:
-            r = ROBOT_CONFIG["default_blend_radius"]
-
-        pose_int = [int(p * 1000) if i < 3 else int(p * 1000) for i, p in enumerate(pose)]
-
-        command = {
-            "command": "movej_p",
-            "pose": pose_int,
-            "v": v,
-            "r": r,
-            "trajectory_connect": trajectory_connect,
-        }
-
-        response = self._send_command(command)
-        if response and response.get("receive_state"):
-            return self._wait_for_trajectory()
-        return False
-
-    def movel(self, pose, v=None, r=None, trajectory_connect=0):
-        if v is None:
-            v = ROBOT_CONFIG["default_speed"]
-        if r is None:
-            r = ROBOT_CONFIG["default_blend_radius"]
-
-        pose_int = [int(p * 1000) if i < 3 else int(p * 1000) for i, p in enumerate(pose)]
-
-        command = {
-            "command": "movel",
-            "pose": pose_int,
-            "v": v,
-            "r": r,
-            "trajectory_connect": trajectory_connect,
-        }
-
-        response = self._send_command(command)
-        if response and response.get("receive_state"):
-            return self._wait_for_trajectory()
-        return False
-
-    def movej(self, joint, v=None, r=None, trajectory_connect=0):
-        if v is None:
-            v = ROBOT_CONFIG["default_speed"]
-        if r is None:
-            r = ROBOT_CONFIG["default_blend_radius"]
-
-        joint_int = [int(j * 1000) for j in joint]
-
-        command = {
-            "command": "movej",
-            "joint": joint_int,
-            "v": v,
-            "r": r,
-            "trajectory_connect": trajectory_connect,
-        }
-
-        response = self._send_command(command)
-        if response and response.get("receive_state"):
-            return self._wait_for_trajectory()
-        return False
-
-    def _wait_for_trajectory(self, timeout=30):
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            try:
-                self.socket.settimeout(0.5)
-                response = b""
-                while True:
-                    try:
-                        chunk = self.socket.recv(1024)
-                        if not chunk:
-                            break
-                        response += chunk
-                        if b"\n" in response:
-                            break
-                    except socket.timeout:
-                        break
-
-                if response:
-                    try:
-                        data = json.loads(response.decode("utf-8").strip())
-                        if data.get("state") == "current_trajectory_state":
-                            return data.get("trajectory_state", False)
-                    except json.JSONDecodeError:
-                        pass
-            except Exception as e:
-                pass
-
-            time.sleep(0.1)
-
-        return False
+    def movej(self, joint, v=None, r=None, trajectory_connect=0, block=None):
+        self._ensure_connected()
+        joint = self._normalize_joint(joint)
+        v, r, block = self._motion_args(v, r, block)
+        ret = self.arm.rm_movej(joint, int(v), int(r), int(trajectory_connect), int(block))
+        return self._sdk_ok(ret, "rm_movej")
 
     def get_current_pose(self):
-        command = {"command": "get_pose"}
-        response = self._send_command(command)
-        if response and "pose" in response:
-            pose = response["pose"]
-            return [p / 1000.0 for p in pose]
-        return None
+        state = self._get_current_state()
+        if state is None:
+            return None
+        return state.get("pose")
 
     def get_current_joint(self):
-        command = {"command": "get_joint"}
-        response = self._send_command(command)
-        if response and "joint" in response:
-            joint = response["joint"]
-            return [j / 1000.0 for j in joint]
+        self._ensure_connected()
+
+        try:
+            ret = self.arm.rm_get_joint_degree()
+        except AttributeError:
+            state = self._get_current_state()
+            return None if state is None else state.get("joint")
+
+        code, value = self._split_sdk_result(ret)
+        if code == 0:
+            return value
+        print(f"rm_get_joint_degree failed, SDK return code: {code}")
         return None
 
     def set_speed(self, speed):
-        command = {"command": "set_speed", "speed": speed}
-        response = self._send_command(command)
-        return response and response.get("set_state", False)
+        if not (1 <= int(speed) <= 100):
+            print("Robot speed must be in range 1-100")
+            return False
+        self.default_speed = int(speed)
+        return True
+
+    def _ensure_connected(self):
+        if not self._connected or self.arm is None:
+            raise RuntimeError("Robot not connected")
+
+    def _motion_args(self, v, r, block):
+        if v is None:
+            v = self.default_speed
+        if r is None:
+            r = self.default_blend_radius
+        if block is None:
+            block = self.default_block
+        return v, r, block
+
+    def _normalize_pose(self, pose) -> List[float]:
+        if len(pose) != 6:
+            raise ValueError("Robot pose must be [x, y, z, rx, ry, rz]")
+        return [float(value) for value in pose]
+
+    def _normalize_joint(self, joint) -> List[float]:
+        if len(joint) not in (6, 7):
+            raise ValueError("Robot joint target must contain 6 or 7 joint values")
+        values = [float(value) for value in joint]
+        if self.joint_unit == "rad":
+            values = [value * 180.0 / 3.141592653589793 for value in values]
+        return values
+
+    def _get_current_state(self) -> Optional[Dict[str, Any]]:
+        self._ensure_connected()
+        ret = self.arm.rm_get_current_arm_state()
+        code, state = self._split_sdk_result(ret)
+        if code == 0 and isinstance(state, dict):
+            return state
+        print(f"rm_get_current_arm_state failed, SDK return code: {code}")
+        return None
+
+    def _split_sdk_result(self, ret: Any) -> Tuple[int, Any]:
+        if isinstance(ret, tuple) and len(ret) >= 2:
+            return int(ret[0]), ret[1]
+        if isinstance(ret, list) and len(ret) >= 2:
+            return int(ret[0]), ret[1]
+        return int(ret), None
+
+    def _sdk_ok(self, ret: int, method_name: str) -> bool:
+        if ret == 0:
+            return True
+        print(f"{method_name} failed, SDK return code: {ret}")
+        return False
 
     def __del__(self):
-        self.disconnect()
+        try:
+            self.disconnect()
+        except Exception:
+            pass

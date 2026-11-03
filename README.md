@@ -17,7 +17,7 @@
 
 | 设备 | 型号 | 说明 |
 |------|------|------|
-| 机械臂 | RealMan 系列 | 支持 JSON 通信协议 |
+| 机械臂 | RealMan 系列 | 使用 RealMan 官方 Python SDK |
 | 相机 | Intel RealSense D435 | 深度相机 |
 | 夹爪 | RealMan 末端夹爪 | 支持 hand_follow_angle 接口 |
 | 控制器 | PC | Windows/Linux，建议配置 GPU |
@@ -28,7 +28,7 @@
 - Windows 10/11 或 Ubuntu 18.04+
 
 ### Python 版本
-- Python 3.8 ~ 3.11
+- Python 3.9 ~ 3.11
 
 ### 依赖库
 ```
@@ -39,6 +39,8 @@ scipy==1.12.0
 torch==2.1.0
 torchvision==0.16.0
 detectron2@git+https://github.com/facebookresearch/detectron2.git@v0.6
+paho-mqtt==1.6.1
+Robotic_Arm
 ```
 
 ## 安装步骤
@@ -110,7 +112,23 @@ pip install -e .
 pip install -r requirements.txt
 ```
 
-### 6. 安装 pyrealsense2
+### 6. 安装 RealMan Python SDK
+
+项目已在 `requirements.txt` 中加入官方 SDK 包。如需单独安装：
+
+```bash
+pip install Robotic_Arm
+```
+
+SDK 使用入口为：
+
+```python
+from Robotic_Arm.rm_robot_interface import *
+```
+
+官方 SDK 要求 Python 3.9 及以上，支持 Windows、Linux x86 和 Linux ARM。
+
+### 7. 安装 pyrealsense2
 
 ```bash
 pip install pyrealsense2
@@ -129,8 +147,13 @@ ROBOT_CONFIG = {
     "host": "192.168.1.10",      # 机械臂控制器IP地址
     "port": 8080,                 # 通信端口
     "timeout": 10,                # 通信超时时间（秒）
+    "sdk_timeout_ms": 10000,       # SDK接口超时时间（毫秒）
+    "sdk_log_level": 3,            # SDK日志级别
+    "run_mode": None,              # 可选：机械臂运行模式，None表示不主动设置
     "default_speed": 30,          # 默认运动速度（0-100）
     "default_blend_radius": 0,    # 默认交融半径（0-100）
+    "default_block": 1,            # 1表示阻塞等待运动完成
+    "joint_unit": "deg",           # movej关节输入单位：deg或rad
 }
 ```
 
@@ -227,13 +250,52 @@ TRAIN_CONFIG = {
 python main.py
 ```
 
+### 2.1 运行 MQTT 通信服务
+
+联调前先启动 MQTT Broker，例如本机 `127.0.0.1:1883`。目标识别模块侧启动：
+
+```bash
+python scripts/run_mqtt_service.py --host 127.0.0.1 --port 1883 --module-id trm-001
+```
+
+前端侧可用示例脚本发送初始化、识别或抓取任务：
+
+```bash
+python examples/mqtt_frontend_demo.py --task initialize
+python examples/mqtt_frontend_demo.py --task recognize
+python examples/mqtt_frontend_demo.py --task hole_recognize
+python examples/mqtt_frontend_demo.py --task grasp
+python examples/mqtt_frontend_demo.py --task hole_grasp
+```
+
+模式切换与手动关节控制（V0.3 新增）：
+
+```bash
+# 切换到手动模式，然后低速逐关节运动（速度百分比可用 --speed 调整）
+python examples/mqtt_frontend_demo.py --task set_manual
+python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
+
+# 切回自动模式后才能下发识别和抓取任务
+python examples/mqtt_frontend_demo.py --task set_auto
+python examples/mqtt_frontend_demo.py --task hole_grasp
+```
+
+联调阶段建议先用 mock 运行时（默认），走通消息回路后再连接真实机械臂：
+
+```bash
+python scripts/run_mqtt_service.py --runtime mock      # 无硬件联调
+python scripts/run_mqtt_service.py --runtime hardware  # 真实 RealMan 机械臂
+```
+
+接口定义见 `../docs/MQTT接口通信协议_V0.3.md`。
+
 ### 3. 操作流程
 
 程序启动后会自动执行以下流程：
 
 1. **初始化相机** - 启动 RealSense 相机并配置参数
 2. **初始化检测器** - 加载自定义训练模型或预训练模型
-3. **连接机器人** - 建立与机械臂控制器的 TCP 连接
+3. **连接机器人** - 通过 RealMan 官方 Python SDK 建立机械臂连接
 4. **连接夹爪** - 建立与末端夹爪的通信
 5. **物体检测** - 实时检测目标物体
 6. **位姿估计** - 根据检测结果计算物体位姿
@@ -264,6 +326,45 @@ python main.py
 4. 模型评估        - 评估训练结果
 5. 部署使用        - 将训练好的模型用于抓取
 ```
+
+## 孔位抓取识别模型
+
+针对当前夹爪需要契合物体两侧孔位的抓取方式，工程新增了孔位关键点模型。它不只输出目标框，而是输出两侧孔位中心、孔位安装面参考点，并结合深度图计算 `pre_grasp_pose`、`insert_pose` 和 `retreat_pose`。
+
+### 数据集格式
+
+数据集放在：
+
+```text
+dataset/hole_grasp/
+├── images/
+├── train.json
+└── val.json
+```
+
+标注格式使用 COCO keypoints。关键点名称见 `config/config.py` 中的 `HOLE_KEYPOINT_CONFIG["keypoint_names"]`。
+
+详细采集和标注建议见 `../docs/孔位抓取识别模型方案.md`。
+
+### 训练孔位关键点模型
+
+```bash
+python vision/train_hole_keypoint.py --mode train --dataset-dir dataset/hole_grasp
+```
+
+### 评估模型
+
+```bash
+python vision/train_hole_keypoint.py --mode eval --dataset-dir dataset/hole_grasp --model-path models/hole_keypoint/model_final.pth
+```
+
+### 单图推理
+
+```bash
+python scripts/run_hole_grasp_detection.py --image test.jpg --depth test_depth.png --output annotated.jpg
+```
+
+推理输出会包含孔位 2D 坐标；如果提供深度图，还会输出机器人坐标系下的孔位和抓取位姿。
 
 ### 1. 数据采集
 
@@ -405,11 +506,11 @@ lora_grasp/
 
 #### robot/realman_robot.py
 实现 RealMan 机械臂控制接口：
-- TCP socket 通信连接
+- 基于 RealMan 官方 Python SDK 创建和释放机械臂连接
 - `movej_p` 关节空间规划到位姿
 - `movel` 直线运动
 - `movej` 关节运动
-- 轨迹完成等待机制
+- 阻塞式运动结果返回和当前位姿查询
 
 #### gripper/gripper.py
 实现末端夹爪控制接口：
@@ -458,22 +559,31 @@ lora_grasp/
 
 ### 机械臂控制接口
 
-使用 RealMan 机器人 JSON 协议，主要指令：
+使用 RealMan 官方 Python SDK，项目内部仍通过 `RealManRobot` 适配类调用。笛卡尔位姿格式为 `[x, y, z, rx, ry, rz]`，位置单位为米，姿态单位为弧度。
 
 #### movej_p（关节空间规划到目标位姿）
-```json
-{"command":"movej_p","pose":[100000,200000,30000,400,500,600],"v":50,"r":0,"trajectory_connect":0}
+```python
+robot.movej_p([0.30, 0.00, 0.40, 0.0, 0.0, 0.0], v=30, r=0)
 ```
 
 参数说明：
-- `pose`: 目标位姿 [x, y, z, rx, ry, rz]，单位：0.001mm 和 0.001rad
+- `pose`: 目标位姿 `[x, y, z, rx, ry, rz]`，位置单位为米，姿态单位为弧度
 - `v`: 速度百分比（1-100）
 - `r`: 交融半径百分比（0-100）
+- `trajectory_connect`: 轨迹连接标志，默认0
+- `block`: 是否阻塞等待运动完成，默认使用 `ROBOT_CONFIG["default_block"]`
 
 #### movel（直线运动）
-```json
-{"command":"movel","pose":[100000,200000,30000,400,500,600],"v":50,"r":0,"trajectory_connect":0}
+```python
+robot.movel([0.30, 0.00, 0.35, 0.0, 0.0, 0.0], v=20, r=0)
 ```
+
+#### movej（关节运动）
+```python
+robot.movej([0, -30, 60, 0, 45, 0], v=30, r=0)
+```
+
+`movej` 默认使用角度制。若输入为弧度，请将 `ROBOT_CONFIG["joint_unit"]` 设置为 `"rad"`。
 
 ### 夹爪控制接口
 
@@ -538,6 +648,8 @@ lora_grasp/
 - 确认机械臂控制器 IP 地址正确
 - 检查防火墙设置，确保端口 8080 开放
 - 使用 `ping` 测试网络连通性
+- 确认已安装官方 SDK：`pip install Robotic_Arm`
+- 确认 Python 版本不低于 3.9
 
 ### Detectron2 安装问题
 

@@ -1,0 +1,341 @@
+import threading
+import time
+from typing import Any, Dict, Optional
+
+from .manual_motion import (
+    merge_mode_config,
+    validate_manual_joint_command,
+    validate_mode_switch,
+)
+
+
+class MockRecognitionRuntime:
+    """Hardware-free runtime used for MQTT integration tests and frontend联调."""
+
+    def __init__(self, mode_config: Optional[Dict[str, Any]] = None) -> None:
+        self.mode_config = merge_mode_config(mode_config)
+        self.system_state = "idle"
+        self.operation_mode = self.mode_config["default_mode"]
+        self.current_task_id: Optional[str] = None
+        self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
+        self.last_manual_motion: Optional[Dict[str, Any]] = None
+        self._lock = threading.RLock()
+        self.started_at = time.monotonic()
+
+    def set_mode(self, mode: str) -> Dict[str, Any]:
+        """Switch between automatic vision tasks and manual joint control."""
+        normalized, error = validate_mode_switch(
+            mode,
+            self.operation_mode,
+            self.current_task_id,
+            self.system_state,
+            self.mode_config["allowed_modes"],
+        )
+        if error:
+            return error
+
+        with self._lock:
+            self.operation_mode = normalized
+            self.system_state = "idle"
+
+        return {
+            "accepted": True,
+            "code": "ok",
+            "mode": normalized,
+            "message": f"operation mode switched to {normalized}",
+        }
+
+    def manual_joint_move(
+        self,
+        joints: Any,
+        speed: Any = None,
+        joint_unit: str = None,
+        blend_radius: Any = None,
+        block: Any = True,
+    ) -> Dict[str, Any]:
+        """Validate and simulate a manual joint-space command.
+
+        The hardware runtime uses the same contract and forwards the validated
+        values to RealManRobot.movej. Keeping validation here makes the mock
+        service useful for frontend and MQTT integration tests.
+        """
+        if self.operation_mode != "manual":
+            return {
+                "accepted": False,
+                "code": "mode_mismatch",
+                "mode": self.operation_mode,
+                "message": "manual joint commands require manual mode",
+            }
+
+        command, error = validate_manual_joint_command(
+            joints, speed, joint_unit, blend_radius, self.mode_config
+        )
+        if error:
+            return error
+
+        with self._lock:
+            self.system_state = "manual_moving"
+            self.current_joints = command["joints"]
+            self.last_manual_motion = {**command, "block": bool(block)}
+            self.system_state = "idle"
+
+        return {
+            "accepted": True,
+            "code": "ok",
+            "mode": self.operation_mode,
+            "robot_result": "completed",
+            "joints": command["joints"],
+            "joint_unit": command["joint_unit"],
+            "speed_percent": command["speed_percent"],
+            "current_joints": list(self.current_joints),
+        }
+
+    def control(self, command: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
+        if command == "set_mode":
+            return self.set_mode(parameters.get("mode"))
+        if command == "initialize":
+            self.system_state = "idle"
+        elif command == "start":
+            self.system_state = "running"
+        elif command == "stop":
+            self.system_state = "idle"
+            self.current_task_id = None
+        elif command == "pause":
+            self.system_state = "paused"
+        elif command == "resume":
+            self.system_state = "running"
+        elif command == "reset":
+            self.system_state = "idle"
+            self.current_task_id = None
+        elif command == "emergency_stop":
+            self.system_state = "emergency_stop"
+        else:
+            return {
+                "accepted": False,
+                "command": command,
+                "status": self.system_state,
+                "code": "invalid_command",
+                "message": f"unsupported command: {command}",
+            }
+
+        return {
+            "accepted": True,
+            "command": command,
+            "status": self.system_state,
+            "mode": self.operation_mode,
+            "code": "ok",
+            "message": "command accepted",
+            "parameters": parameters,
+        }
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "system_state": self.system_state,
+            "operation_mode": self.operation_mode,
+            "current_task_id": self.current_task_id,
+            "current_joints": list(self.current_joints),
+            "capabilities": {
+                "automatic_recognition": True,
+                "automatic_grasp": True,
+                "manual_joint_control": True,
+            },
+            "uptime_s": int(time.monotonic() - self.started_at),
+            "devices": {
+                "depth_camera": {
+                    "online": False,
+                    "state": "mock",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 50,
+                },
+                "global_camera": {"online": False, "state": "mock"},
+                "light": {"online": False, "state": "mock", "brightness": 0},
+                "robot_arm": {
+                    "online": False,
+                    "initialized": False,
+                    "enabled": False,
+                    "motion_state": "mock",
+                    "fault": False,
+                },
+                "gripper": {"online": False, "state": "mock", "fault": False},
+            },
+            "algorithms": {
+                "recognition": {
+                    "state": "mock",
+                    "model": "mask_rcnn",
+                    "confidence_threshold": 0.7,
+                },
+                "localization": {"state": "mock"},
+                "fusion": {"state": "mock", "sources": ["global_camera", "depth_camera"]},
+            },
+        }
+
+    def recognize(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if self.operation_mode != "auto":
+            return {
+                "task_id": request.get("task_id"),
+                "task_type": request.get("task_type", "recognize"),
+                "status": "rejected",
+                "success": False,
+                "failure_reason": "mode_mismatch",
+                "message": "recognition tasks require automatic mode",
+            }
+        task_id = request.get("task_id", f"task-{int(time.time())}")
+        task_type = request.get("task_type", "recognize")
+        self.current_task_id = task_id
+        result = {
+            "task_id": task_id,
+            "task_type": task_type,
+            "status": "completed",
+            "success": True,
+            "duration_ms": 100,
+            "recognition_result": {
+                "detected": True,
+                "target_count": 1,
+                "targets": [
+                    {
+                        "target_id": "obj-001",
+                        "class_id": 0,
+                        "class_name": request.get("target_types", ["sample_can"])[0],
+                        "confidence": 0.96,
+                        "bbox": {"x": 420, "y": 260, "width": 115, "height": 180},
+                        "pixel_center": {"u": 477, "v": 350},
+                    }
+                ],
+            },
+            "failure_reason": None,
+        }
+        if task_type == "hole_recognize":
+            result["recognition_result"]["targets"][0]["keypoints"] = {
+                "left_hole_center": {"x": 451, "y": 356, "score": 0.94, "visible": True},
+                "right_hole_center": {"x": 505, "y": 356, "score": 0.93, "visible": True},
+                "plate_top_left": {"x": 435, "y": 302, "score": 0.88, "visible": True},
+                "plate_top_right": {"x": 522, "y": 303, "score": 0.87, "visible": True},
+            }
+            result["hole_grasp_result"] = {
+                "available": True,
+                "target_id": "obj-001",
+                "hole_pair": {
+                    "coordinate_frame": "robot_base",
+                    "left_hole": {"x": 0.312, "y": -0.045, "z": 0.238, "unit": "m"},
+                    "right_hole": {"x": 0.312, "y": 0.045, "z": 0.238, "unit": "m"},
+                    "center": {"x": 0.312, "y": 0.0, "z": 0.238, "unit": "m"},
+                    "hole_axis": {"x": 0.0, "y": 1.0, "z": 0.0},
+                    "approach_normal": {"x": 1.0, "y": 0.0, "z": 0.0},
+                    "hole_distance_m": 0.09,
+                },
+                "confidence": 0.92,
+            }
+        self.current_task_id = None
+        return result
+
+    def grasp(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if self.operation_mode != "auto":
+            return {
+                "task_id": request.get("task_id"),
+                "task_type": request.get("task_type", "grasp"),
+                "status": "rejected",
+                "success": False,
+                "failure_reason": "mode_mismatch",
+                "message": "grasp tasks require automatic mode",
+            }
+        task_id = request.get("task_id", f"task-{int(time.time())}")
+        task_type = request.get("task_type", "grasp")
+        self.current_task_id = task_id
+        hole_grasp_result = {
+            "available": True,
+            "target_id": request.get("target_id") or "obj-001",
+            "hole_pair": {
+                "coordinate_frame": "robot_base",
+                "left_hole": {"x": 0.312, "y": -0.045, "z": 0.238, "unit": "m"},
+                "right_hole": {"x": 0.312, "y": 0.045, "z": 0.238, "unit": "m"},
+                "center": {"x": 0.312, "y": 0.0, "z": 0.238, "unit": "m"},
+                "hole_axis": {"x": 0.0, "y": 1.0, "z": 0.0},
+                "approach_normal": {"x": 1.0, "y": 0.0, "z": 0.0},
+                "hole_distance_m": 0.09,
+            },
+            "pre_grasp_pose": {
+                "coordinate_frame": "robot_base",
+                "position": {"x": 0.232, "y": 0.0, "z": 0.238, "unit": "m"},
+                "orientation": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "unit": "rad", "type": "euler_xyz"},
+            },
+            "grasp_pose": {
+                "coordinate_frame": "robot_base",
+                "position": {"x": 0.312, "y": 0.0, "z": 0.238, "unit": "m"},
+                "orientation": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "unit": "rad", "type": "euler_xyz"},
+            },
+            "insert_pose": {
+                "coordinate_frame": "robot_base",
+                "position": {"x": 0.327, "y": 0.0, "z": 0.238, "unit": "m"},
+                "orientation": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "unit": "rad", "type": "euler_xyz"},
+            },
+            "retreat_pose": {
+                "coordinate_frame": "robot_base",
+                "position": {"x": 0.192, "y": 0.0, "z": 0.238, "unit": "m"},
+                "orientation": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "unit": "rad", "type": "euler_xyz"},
+            },
+            "retry_offsets": [
+                {"dx": 0.0, "dy": 0.0, "dz": 0.0, "unit": "m"},
+                {"dx": 0.0015, "dy": 0.0, "dz": 0.0, "unit": "m"},
+                {"dx": -0.0015, "dy": 0.0, "dz": 0.0, "unit": "m"},
+            ],
+            "confidence": 0.92,
+        }
+        result = {
+            "task_id": task_id,
+            "task_type": task_type,
+            "status": "completed",
+            "success": True,
+            "duration_ms": 300,
+            "recognition_result": {"detected": True, "target_count": 1},
+            "location_result": {
+                "coordinate_frame": "robot_base",
+                "position": {"x": 0.312, "y": -0.045, "z": 0.238, "unit": "m"},
+                "orientation": {"roll": 0.0, "pitch": 0.12, "yaw": -0.03, "unit": "rad"},
+                "confidence": 0.92,
+                "fusion_sources": ["global_camera", "depth_camera"],
+            },
+            "grasp_result": {
+                "target_id": request.get("target_id") or "obj-001",
+                "robot_result": "completed",
+                "gripper_result": "closed",
+            },
+            "hole_grasp_result": hole_grasp_result,
+            "grasp_execution_result": {
+                "second_detection_used": task_type == "hole_grasp",
+                "retry_count": 0,
+                "final_retry_offset": {"dx": 0.0, "dy": 0.0, "dz": 0.0, "unit": "m"},
+                "robot_result": "completed",
+                "gripper_result": "locked",
+                "lift_result": "completed",
+            },
+            "failure_reason": None,
+        }
+        self.current_task_id = None
+        return result
+
+    def task_control(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        command = request.get("command")
+        if command in {"cancel", "stop"}:
+            self.current_task_id = None
+            self.system_state = "idle"
+            status = "cancelled" if command == "cancel" else "failed"
+        elif command == "pause":
+            self.system_state = "paused"
+            status = "paused"
+        elif command == "resume":
+            self.system_state = "running"
+            status = "running"
+        else:
+            return {
+                "accepted": False,
+                "code": "invalid_command",
+                "message": f"unsupported task control command: {command}",
+            }
+
+        return {
+            "accepted": True,
+            "task_id": request.get("task_id"),
+            "command": command,
+            "status": status,
+        }

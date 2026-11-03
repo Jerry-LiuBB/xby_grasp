@@ -6,8 +6,13 @@ ROBOT_CONFIG = {
     "host": "192.168.1.10",
     "port": 8080,
     "timeout": 10,
+    "sdk_timeout_ms": 10000,
+    "sdk_log_level": 3,
+    "run_mode": None,
     "default_speed": 30,
     "default_blend_radius": 0,
+    "default_block": 1,
+    "joint_unit": "deg",
 }
 
 CAMERA_CONFIG = {
@@ -55,6 +60,19 @@ GRASP_CONFIG = {
     "safe_height": 0.40,
 }
 
+# Operation mode and manual motion safety defaults.  The MQTT service starts in
+# automatic mode; manual joint commands are accepted only after an explicit
+# switch to manual mode.
+MODE_CONFIG = {
+    "default_mode": "auto",
+    "allowed_modes": ["auto", "manual"],
+    "manual_joint_unit": "deg",
+    "manual_default_speed": 10,
+    "manual_min_speed": 1,
+    "manual_max_speed": 30,
+    "manual_joint_count": 6,
+}
+
 DETECTRON2_CONFIG = {
     "base_model": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
     "confidence_threshold": 0.7,
@@ -83,4 +101,69 @@ DEBUG_CONFIG = {
     "save_images": False,
     "image_save_path": os.path.join(PROJECT_ROOT, "images"),
     "log_level": "INFO",
+}
+
+HOLE_KEYPOINT_CONFIG = {
+    "base_model": "COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml",
+    "pretrained_weights": "COCO-Keypoints/keypoint_rcnn_R_50_FPN_3x.yaml",
+    "dataset_dir": os.path.join(PROJECT_ROOT, "dataset", "hole_grasp"),
+    "output_dir": os.path.join(PROJECT_ROOT, "models", "hole_keypoint"),
+    "model_path": os.path.join(PROJECT_ROOT, "models", "hole_keypoint", "model_final.pth"),
+    "metadata_name": "hole_grasp_train",
+    "device": "cuda",
+    "num_classes": 1,
+    "class_names": ["hole_grasp_object"],
+    "keypoint_names": [
+        "left_hole_center",
+        "right_hole_center",
+        "plate_top_left",
+        "plate_top_right",
+        "plate_bottom_left",
+        "plate_bottom_right",
+        "cylinder_top_center",
+        "cylinder_bottom_center",
+    ],
+    "keypoint_flip_map": [
+        ("left_hole_center", "right_hole_center"),
+        ("plate_top_left", "plate_top_right"),
+        ("plate_bottom_left", "plate_bottom_right"),
+    ],
+    "left_hole_keypoint": "left_hole_center",
+    "right_hole_keypoint": "right_hole_center",
+    "normal_reference_keypoints": [
+        "plate_top_left",
+        "plate_top_right",
+        "plate_bottom_left",
+        "plate_bottom_right",
+    ],
+    "confidence_threshold": 0.7,
+    "keypoint_score_threshold": 0.6,
+    "num_workers": 4,
+    "batch_size": 2,
+    "learning_rate": 0.00025,
+    "max_iter": 6000,
+    "eval_period": 500,
+    "checkpoint_period": 500,
+}
+
+HOLE_GRASP_CONFIG = {
+    "approach_distance_m": 0.08,
+    "insert_distance_m": 0.015,
+    "retreat_distance_m": 0.12,
+    "min_hole_distance_m": 0.03,
+    "max_hole_distance_m": 0.35,
+    "default_approach_normal_robot": [1.0, 0.0, 0.0],
+}
+
+MQTT_CONFIG = {
+    "host": "127.0.0.1",
+    "port": 1883,
+    "module_id": "trm-001",
+    "client_id": None,
+    "topic_base": "xby/target_recognition/v1",
+    "username": None,
+    "password": None,
+    "keepalive_s": 30,
+    "clean_session": True,
+    "heartbeat_interval_s": 2,
 }
