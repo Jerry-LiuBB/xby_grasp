@@ -21,7 +21,17 @@ class ObjectDetector:
         self.target_height = OBJECT_CONFIG["target_height"]
         self.predictor = None
         self.metadata = None
+        # RealSense normally reports millimeters (0.001 m/unit), but the
+        # device scale is runtime-specific. RealSenseCamera updates this after
+        # opening the device.
+        self.depth_scale = 0.001
         self._initialized = False
+
+    def set_depth_scale(self, depth_scale):
+        depth_scale = float(depth_scale)
+        if depth_scale <= 0:
+            raise ValueError("depth_scale must be positive")
+        self.depth_scale = depth_scale
 
     def init_detector(self):
         if not DETECTRON2_AVAILABLE:
@@ -94,7 +104,7 @@ class ObjectDetector:
             depth_region = depth_image[y_min:y_max, x_min:x_max]
             valid_depths = depth_region[depth_region > 0]
             if len(valid_depths) > 0:
-                depth_value = np.mean(valid_depths) * 0.001
+                depth_value = np.mean(valid_depths) * self.depth_scale
 
         result = {
             "detected": True,
@@ -137,7 +147,7 @@ class ObjectDetector:
             valid_depth = depth_image[mask]
             valid_depth = valid_depth[valid_depth > 0]
             if len(valid_depth) > 0:
-                depth_value = np.mean(valid_depth) * 0.001
+                depth_value = np.mean(valid_depth) * self.depth_scale
             else:
                 depth_value = 0.0
         else:

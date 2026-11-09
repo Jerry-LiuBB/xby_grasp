@@ -11,6 +11,11 @@ class RealSenseCamera:
         self.colorizer = rs.colorizer()
         self.align = rs.align(rs.stream.color)
         self.intrinsics = None
+        self.depth_scale = 0.001
+        self.visual_preset = None
+        self.spatial_filter = None
+        self.temporal_filter = None
+        self.hole_filling_filter = None
         self._initialized = False
 
     def init(self):
@@ -19,15 +24,12 @@ class RealSenseCamera:
 
         profile = self.pipeline.start(self.config)
         depth_sensor = profile.get_device().first_depth_sensor()
-        depth_sensor.set_option(rs.option.min_distance, CAMERA_CONFIG["min_distance"])
-        depth_sensor.set_option(rs.option.max_distance, CAMERA_CONFIG["max_distance"])
-        
-        preset_range = depth_sensor.get_option_range(rs.option.visual_preset)
-        for i in range(int(preset_range.max)):
-            preset_name = depth_sensor.get_option_value_description(rs.option.visual_preset, i)
-            if CAMERA_CONFIG["preset"].lower() in preset_name.lower():
-                depth_sensor.set_option(rs.option.visual_preset, i)
-                break
+        self.depth_scale = float(depth_sensor.get_depth_scale())
+        print(f"RealSense depth scale: {self.depth_scale} m/unit")
+        self._configure_visual_preset(depth_sensor)
+        self._set_sensor_option(depth_sensor, rs.option.min_distance, CAMERA_CONFIG["min_distance"])
+        self._set_sensor_option(depth_sensor, rs.option.max_distance, CAMERA_CONFIG["max_distance"])
+        self._configure_depth_filters()
 
         self.colorizer.set_option(rs.option.color_scheme, CAMERA_CONFIG["colorizer_scheme"])
 
@@ -39,6 +41,81 @@ class RealSenseCamera:
 
         self._initialized = True
         return True
+
+    @staticmethod
+    def _normalize_preset_name(value):
+        """Normalize names such as ``HighAccuracy`` and ``High Accuracy``."""
+        return "".join(character.lower() for character in str(value) if character.isalnum())
+
+    def _configure_visual_preset(self, depth_sensor):
+        requested = self._normalize_preset_name(CAMERA_CONFIG.get("preset", "High Accuracy"))
+        try:
+            option_range = depth_sensor.get_option_range(rs.option.visual_preset)
+            step = float(option_range.step) or 1.0
+            count = int(round((float(option_range.max) - float(option_range.min)) / step))
+            values = [float(option_range.min) + index * step for index in range(count + 1)]
+        except Exception as exc:
+            print(f"Unable to enumerate RealSense visual presets: {exc}")
+            return
+
+        for value in values:
+            try:
+                preset_name = depth_sensor.get_option_value_description(rs.option.visual_preset, value)
+            except Exception:
+                continue
+            normalized_name = self._normalize_preset_name(preset_name)
+            if requested == normalized_name or requested in normalized_name or normalized_name in requested:
+                try:
+                    depth_sensor.set_option(rs.option.visual_preset, value)
+                    self.visual_preset = preset_name
+                    print(f"RealSense visual preset: {preset_name}")
+                except Exception as exc:
+                    print(f"Failed to set RealSense visual preset {preset_name}: {exc}")
+                return
+
+        print(f"RealSense visual preset not found: {CAMERA_CONFIG.get('preset')}")
+
+    @staticmethod
+    def _set_sensor_option(sensor, option, value):
+        try:
+            sensor.set_option(option, float(value))
+        except Exception as exc:
+            # Some firmware versions expose different sensor options.  Keep
+            # initialization usable while making the omission visible.
+            print(f"RealSense option {option} unavailable: {exc}")
+
+    def _configure_depth_filters(self):
+        if CAMERA_CONFIG.get("enable_spatial_filter", False):
+            self.spatial_filter = rs.spatial_filter()
+            self._set_sensor_option(
+                self.spatial_filter,
+                rs.option.filter_magnitude,
+                CAMERA_CONFIG.get("spatial_filter_magnitude", 2),
+            )
+            self._set_sensor_option(
+                self.spatial_filter,
+                rs.option.filter_smooth_alpha,
+                CAMERA_CONFIG.get("spatial_filter_alpha", 0.5),
+            )
+            self._set_sensor_option(
+                self.spatial_filter,
+                rs.option.filter_smooth_delta,
+                CAMERA_CONFIG.get("spatial_filter_delta", 20),
+            )
+        if CAMERA_CONFIG.get("enable_temporal_filter", False):
+            self.temporal_filter = rs.temporal_filter()
+            self._set_sensor_option(
+                self.temporal_filter,
+                rs.option.filter_smooth_alpha,
+                CAMERA_CONFIG.get("temporal_filter_alpha", 0.4),
+            )
+            self._set_sensor_option(
+                self.temporal_filter,
+                rs.option.filter_smooth_delta,
+                CAMERA_CONFIG.get("temporal_filter_delta", 20),
+            )
+        if CAMERA_CONFIG.get("enable_hole_filling", False):
+            self.hole_filling_filter = rs.hole_filling_filter()
 
     def get_frames(self):
         if not self._initialized:
@@ -52,6 +129,13 @@ class RealSenseCamera:
 
         if not depth_frame or not color_frame:
             return None, None, None
+
+        if self.spatial_filter is not None:
+            depth_frame = self.spatial_filter.process(depth_frame)
+        if self.temporal_filter is not None:
+            depth_frame = self.temporal_filter.process(depth_frame)
+        if self.hole_filling_filter is not None:
+            depth_frame = self.hole_filling_filter.process(depth_frame)
 
         depth_image = np.asanyarray(depth_frame.get_data())
         color_image = np.asanyarray(color_frame.get_data())
@@ -67,7 +151,7 @@ class RealSenseCamera:
         if depth_value == 0:
             return 0.0
 
-        return depth_value * 0.001
+        return float(depth_value) * self.depth_scale
 
     def pixel_to_world(self, depth_image, x, y):
         depth = self.get_depth_at_pixel(depth_image, x, y)
@@ -79,6 +163,9 @@ class RealSenseCamera:
 
     def get_intrinsics(self):
         return self.intrinsics
+
+    def get_depth_scale(self):
+        return self.depth_scale
 
     def stop(self):
         if self._initialized:

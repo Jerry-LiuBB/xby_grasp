@@ -258,9 +258,16 @@ def collect_images_from_camera(output_dir=None):
             output_dir = os.path.join(TRAIN_CONFIG["dataset_dir"], "images")
 
         os.makedirs(output_dir, exist_ok=True)
+        depth_dir = os.path.join(os.path.dirname(output_dir), "depth")
+        os.makedirs(depth_dir, exist_ok=True)
 
         camera = RealSenseCamera()
         camera.init()
+        depth_scale = camera.get_depth_scale()
+        scale_path = os.path.join(os.path.dirname(output_dir), "depth_scale.json")
+        with open(scale_path, "w", encoding="utf-8") as scale_file:
+            json.dump({"depth_scale_m_per_unit": depth_scale, "depth_unit": "device_native"}, scale_file, indent=2)
+        print(f"Depth scale: {depth_scale} m/unit")
 
         print("Collecting images from camera...")
         print("Press 's' to save image, 'q' to quit")
@@ -274,10 +281,12 @@ def collect_images_from_camera(output_dir=None):
 
             key = cv2.waitKey(1) & 0xFF
 
-            if key == ord('s'):
+            if key == ord('s') and color_image is not None and depth_image is not None:
                 filename = f"image_{count:04d}.jpg"
                 cv2.imwrite(os.path.join(output_dir, filename), color_image)
-                print(f"Saved {filename}")
+                depth_filename = f"image_{count:04d}.png"
+                cv2.imwrite(os.path.join(depth_dir, depth_filename), depth_image)
+                print(f"Saved {filename} and depth/{depth_filename}")
                 count += 1
             elif key == ord('q'):
                 break

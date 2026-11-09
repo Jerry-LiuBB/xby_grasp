@@ -162,6 +162,8 @@ class HardwareRecognitionRuntime:
         detector_ok = self._ensure_detector()
         if not detector_ok:
             errors["recognition"] = self._device_errors.get("recognition", "init failed")
+        elif camera_ok and hasattr(self._detector, "set_depth_scale") and hasattr(self._camera, "get_depth_scale"):
+            self._detector.set_depth_scale(self._camera.get_depth_scale())
 
         if self._global_camera is not None:
             self._device_errors.pop("global_camera", None)

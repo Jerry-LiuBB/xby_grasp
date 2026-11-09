@@ -24,6 +24,8 @@ def main():
     print("Initializing camera...")
     try:
         camera.init()
+        if hasattr(detector, "set_depth_scale"):
+            detector.set_depth_scale(camera.get_depth_scale())
         print("Camera initialized successfully")
     except Exception as e:
         print(f"Failed to initialize camera: {e}")

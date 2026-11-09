@@ -166,7 +166,10 @@ CAMERA_CONFIG = {
     "colorizer_scheme": 9,        # 深度图着色方案
     "min_distance": 0.2,          # 最小检测距离（米）
     "max_distance": 1.73,         # 最大检测距离（米）
-    "preset": "HighDensity",      # 预设配置
+    "preset": "High Accuracy",    # D435 深度高精度预设
+    "enable_spatial_filter": True, # 空间滤波
+    "enable_temporal_filter": True,# 时间滤波
+    "enable_hole_filling": False,  # 结构孔项目不要填充真实孔洞深度
 }
 ```
 
@@ -375,6 +378,8 @@ python tools/label_tool.py --mode collect
 ```
 
 按 `s` 键保存图像，按 `q` 键退出。采集的图像会保存到 `dataset/images/` 目录。
+同时会保存经过 D435 High Accuracy 预设和深度滤波后的原始深度帧到
+`dataset/depth/`，并在 `dataset/depth_scale.json` 记录设备实际 depth scale。
 
 #### 手动准备
 

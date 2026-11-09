@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 
 
 PROTOCOL_NAME = "xby.target_recognition.mqtt"
-PROTOCOL_VERSION = "0.2"
+PROTOCOL_VERSION = "0.3"
 
 
 def utc_timestamp() -> str:

@@ -22,7 +22,20 @@ CAMERA_CONFIG = {
     "colorizer_scheme": 9,
     "min_distance": 0.2,
     "max_distance": 1.73,
-    "preset": "HighDensity",
+    # Intel RealSense visual preset.  Keep this as High Accuracy for depth
+    # localization; the preset name is matched against the device's actual
+    # option description in realsense_camera.py.
+    "preset": "High Accuracy",
+    "enable_spatial_filter": True,
+    "enable_temporal_filter": True,
+    # Keep false for this project: the target contains real structural holes,
+    # and filling invalid hole pixels would fabricate a surface depth.
+    "enable_hole_filling": False,
+    "spatial_filter_magnitude": 2,
+    "spatial_filter_alpha": 0.5,
+    "spatial_filter_delta": 20,
+    "temporal_filter_alpha": 0.4,
+    "temporal_filter_delta": 20,
 }
 
 GRIPPER_CONFIG = {

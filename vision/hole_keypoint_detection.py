@@ -25,6 +25,9 @@ class HoleKeypointDetector:
     def __init__(self):
         self.predictor = None
         self.metadata = None
+        # Default matches the usual D435 depth scale; update from the active
+        # camera with set_depth_scale() whenever a device is available.
+        self.depth_scale = 0.001
         self.transform = CoordinateTransform()
         self.planner = HoleGraspPlanner(
             approach_distance_m=HOLE_GRASP_CONFIG["approach_distance_m"],
@@ -34,6 +37,12 @@ class HoleKeypointDetector:
             max_hole_distance_m=HOLE_GRASP_CONFIG["max_hole_distance_m"],
         )
         self._initialized = False
+
+    def set_depth_scale(self, depth_scale):
+        depth_scale = float(depth_scale)
+        if depth_scale <= 0:
+            raise ValueError("depth_scale must be positive")
+        self.depth_scale = depth_scale
 
     def init_detector(self):
         if not DETECTRON2_AVAILABLE:
@@ -162,9 +171,15 @@ class HoleKeypointDetector:
         valid = region[region > 0]
         if len(valid) == 0:
             return None
+        # Depth PNGs are commonly stored as uint16 millimeters. Live camera
+        # frames use the device's native units and are converted with the
+        # runtime depth scale. Keep the small compatibility heuristic for
+        # standalone millimeter images.
         depth = float(np.median(valid))
         if depth > 10.0:
-            depth *= 0.001
+            depth *= self.depth_scale
+        else:
+            depth *= self.depth_scale if depth_image.dtype.kind in "ui" else 1.0
         return depth
 
     def _estimate_normal(
