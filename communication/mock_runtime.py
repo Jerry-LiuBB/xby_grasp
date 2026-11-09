@@ -9,6 +9,12 @@ from .manual_motion import (
     validate_mode_switch,
 )
 from .module_config import ModuleConfig
+from .module_config import validate_light_command
+
+try:
+    from config.config import CAMERA_CONFIG
+except ImportError:  # pragma: no cover - direct module execution fallback
+    CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
 
 
 class MockRecognitionRuntime:
@@ -22,7 +28,13 @@ class MockRecognitionRuntime:
         self.current_task_id: Optional[str] = None
         self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
         self.last_manual_motion: Optional[Dict[str, Any]] = None
-        self.light_state = {"online": False, "state": "mock", "on": False, "brightness": 0}
+        self.light_state = {
+            "online": False,
+            "state": "mock",
+            "on": False,
+            "brightness_supported": False,
+            "brightness": None,
+        }
         self._lock = threading.RLock()
         self.started_at = time.monotonic()
 
@@ -83,12 +95,22 @@ class MockRecognitionRuntime:
             "accepted": True,
             "code": "ok",
             "mode": self.operation_mode,
-            "robot_result": "completed",
+            "robot_result": "completed" if block else "accepted",
             "joints": command["joints"],
             "joint_unit": command["joint_unit"],
             "speed_percent": command["speed_percent"],
             "current_joints": list(self.current_joints),
         }
+
+    def wait_manual_motion(self, timeout_s: float = 30.0) -> Dict[str, Any]:
+        """Complete an asynchronous mock motion immediately."""
+        with self._lock:
+            self.system_state = "idle"
+            return {
+                "success": True,
+                "robot_result": "completed",
+                "current_joints": list(self.current_joints),
+            }
 
     def get_config(self) -> Dict[str, Any]:
         return self.module_config.all()
@@ -100,26 +122,10 @@ class MockRecognitionRuntime:
         return self._apply_light(payload)
 
     def _apply_light(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        if not isinstance(payload, dict):
-            return {"accepted": False, "code": "invalid_light_command", "message": "payload must be an object"}
-        max_brightness = int(self.module_config.get("light.max_brightness", 100))
-        if "brightness" in payload:
-            try:
-                brightness = int(payload["brightness"])
-            except (TypeError, ValueError):
-                return {"accepted": False, "code": "invalid_light_command", "message": "brightness must be an integer"}
-            if not 0 <= brightness <= max_brightness:
-                return {
-                    "accepted": False,
-                    "code": "invalid_light_command",
-                    "message": f"brightness must be between 0 and {max_brightness}",
-                }
-            self.light_state["brightness"] = brightness
-            self.light_state["on"] = brightness > 0
-        if "on" in payload:
-            if not isinstance(payload["on"], bool):
-                return {"accepted": False, "code": "invalid_light_command", "message": "on must be a boolean"}
-            self.light_state["on"] = payload["on"]
+        error, changes = validate_light_command(payload, supports_brightness=False)
+        if error:
+            return error
+        self.light_state.update(changes)
         return {
             "accepted": True,
             "code": "ok",
@@ -181,12 +187,14 @@ class MockRecognitionRuntime:
                 "depth_camera": {
                     "online": False,
                     "state": "mock",
-                    "width": 1280,
-                    "height": 720,
-                    "fps": 50,
+                    "width": CAMERA_CONFIG.get("width", 848),
+                    "height": CAMERA_CONFIG.get("height", 480),
+                    "fps": CAMERA_CONFIG.get("fps", 90),
+                    "depth_fps": CAMERA_CONFIG.get("depth_fps", CAMERA_CONFIG.get("fps", 90)),
+                    "color_fps": CAMERA_CONFIG.get("color_fps", CAMERA_CONFIG.get("fps", 90)),
                 },
                 "global_camera": {"online": False, "state": "mock"},
-                "light": {"online": False, "state": "mock", "on": self.light_state["on"], "brightness": self.light_state["brightness"]},
+                "light": dict(self.light_state),
                 "robot_arm": {
                     "online": False,
                     "initialized": False,

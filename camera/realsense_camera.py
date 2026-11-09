@@ -19,8 +19,20 @@ class RealSenseCamera:
         self._initialized = False
 
     def init(self):
-        self.config.enable_stream(rs.stream.depth, CAMERA_CONFIG["width"], CAMERA_CONFIG["height"], rs.format.z16, CAMERA_CONFIG["fps"])
-        self.config.enable_stream(rs.stream.color, CAMERA_CONFIG["width"], CAMERA_CONFIG["height"], rs.format.bgr8, CAMERA_CONFIG["fps"])
+        self.config.enable_stream(
+            rs.stream.depth,
+            CAMERA_CONFIG["width"],
+            CAMERA_CONFIG["height"],
+            rs.format.z16,
+            CAMERA_CONFIG.get("depth_fps", CAMERA_CONFIG["fps"]),
+        )
+        self.config.enable_stream(
+            rs.stream.color,
+            CAMERA_CONFIG["width"],
+            CAMERA_CONFIG["height"],
+            rs.format.bgr8,
+            CAMERA_CONFIG.get("color_fps", CAMERA_CONFIG["fps"]),
+        )
 
         profile = self.pipeline.start(self.config)
         depth_sensor = profile.get_device().first_depth_sensor()

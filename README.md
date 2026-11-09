@@ -19,7 +19,7 @@
 |------|------|------|
 | 机械臂 | RealMan 系列 | 使用 RealMan 官方 Python SDK |
 | 相机 | Intel RealSense D435 | 深度相机 |
-| 夹爪 | RealMan 末端夹爪 | 支持 hand_follow_angle 接口 |
+| 夹爪 | 供应商 MQTT-to-CAN 网关 | 开合命令由硬件网关转发到 CAN |
 | 控制器 | PC | Windows/Linux，建议配置 GPU |
 
 ## 软件环境
@@ -162,7 +162,9 @@ ROBOT_CONFIG = {
 CAMERA_CONFIG = {
     "width": 848,                 # 图像宽度
     "height": 480,                # 图像高度
-    "fps": 30,                    # 帧率
+    "fps": 90,                    # 深度流帧率（D435确认配置）
+    "depth_fps": 90,              # 深度流帧率
+    "color_fps": 30,              # 彩色流使用设备支持的帧率
     "colorizer_scheme": 9,        # 深度图着色方案
     "min_distance": 0.2,          # 最小检测距离（米）
     "max_distance": 1.73,         # 最大检测距离（米）
@@ -181,6 +183,12 @@ GRIPPER_CONFIG = {
     "default_speed": 50,          # 默认速度
 }
 ```
+
+夹爪和光源底层由供应商 MQTT-to-CAN 网关控制。项目不再默认通过
+RealMan 控制器 TCP 端口直接控制夹爪。运行硬件模式时，需要注入实现
+`connect()`、`open()`、`close()` 和 `disconnect()` 的夹爪网关适配器；
+光源适配器实现 `set_light(on: bool)`。网关的具体 topic、报文和响应格式
+由硬件供应商提供后配置。
 
 #### 手眼标定配置
 ```python
@@ -216,8 +224,8 @@ DETECTRON2_CONFIG = {
     "base_model": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
     "confidence_threshold": 0.7,   # 置信度阈值
     "device": "cuda",              # 运行设备（cuda/cpu）
-    "num_classes": 1,              # 类别数量（自定义训练时使用）
-    "class_names": ["target_object"],  # 类别名称
+    "num_classes": 2,              # 初版类别：sample_can、solid_sample
+    "class_names": ["sample_can", "solid_sample"],
     "target_class_id": 0,          # 目标类别ID
     "custom_model_path": "models/model_final.pth",  # 自定义模型路径
     "use_custom_model": True,      # 是否使用自定义模型
@@ -299,7 +307,7 @@ python scripts/run_mqtt_service.py --runtime hardware  # 真实 RealMan 机械�
 1. **初始化相机** - 启动 RealSense 相机并配置参数
 2. **初始化检测器** - 加载自定义训练模型或预训练模型
 3. **连接机器人** - 通过 RealMan 官方 Python SDK 建立机械臂连接
-4. **连接夹爪** - 建立与末端夹爪的通信
+4. **连接夹爪网关** - 建立供应商 MQTT-to-CAN 网关通信
 5. **物体检测** - 实时检测目标物体
 6. **位姿估计** - 根据检测结果计算物体位姿
 7. **坐标转换** - 将像素坐标转换为机器人坐标
@@ -518,9 +526,10 @@ lora_grasp/
 - 阻塞式运动结果返回和当前位姿查询
 
 #### gripper/gripper.py
-实现末端夹爪控制接口：
+实现末端夹爪高层控制接口，并将命令交给注入的 MQTT-to-CAN 网关：
 - `hand_follow_angle` 角度跟随控制
 - 夹爪张开/闭合操作
+- 不再直接连接 RealMan 控制器 TCP 端口
 - 末端设备状态查询
 
 #### vision/object_detection.py

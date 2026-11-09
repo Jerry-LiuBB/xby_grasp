@@ -38,7 +38,13 @@ def get_dataset_dicts(dataset_dir, split="train"):
 
         for ann in record["annotations"]:
             ann["bbox_mode"] = 0
-            ann["category_id"] = 0
+            category_id = ann.get("category_id", 0)
+            if not isinstance(category_id, int) or not 0 <= category_id < DETECTRON2_CONFIG["num_classes"]:
+                raise ValueError(
+                    f"{filename}: category_id must be between 0 and "
+                    f"{DETECTRON2_CONFIG['num_classes'] - 1}"
+                )
+            ann["category_id"] = category_id
 
     return dataset_dicts
 

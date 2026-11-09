@@ -24,6 +24,7 @@ class LabelTool:
         self.current_index = 0
         self.brush_size = 5
         self.brush_color = (0, 255, 0)
+        self.current_category_id = 0
 
     def load_images(self, image_dir=None):
         if image_dir is None:
@@ -110,7 +111,7 @@ class LabelTool:
                     annotation = {
                         "bbox": [x1, y1, x2, y2],
                         "bbox_mode": 0,
-                        "category_id": 0,
+                        "category_id": self.current_category_id,
                     }
                     self.annotations.append(annotation)
 
@@ -219,6 +220,7 @@ class LabelTool:
         print("\nLabel Tool Instructions:")
         print("Left click and drag: Draw bounding box")
         print("Right click: Draw mask")
+        print("1/2: Select class (0=sample_can, 1=solid_sample)")
         print("n: Next image")
         print("p: Previous image")
         print("d: Delete last annotation")
@@ -240,6 +242,11 @@ class LabelTool:
                 self.delete_annotation()
             elif key == ord('c'):
                 self.clear_mask()
+            elif key in (ord('1'), ord('2')):
+                self.current_category_id = key - ord('1')
+                names = DETECTRON2_CONFIG["class_names"]
+                if self.current_category_id < len(names):
+                    print(f"Selected class: {names[self.current_category_id]}")
             elif key == ord('s'):
                 self.save_annotation()
             elif key == ord('q'):

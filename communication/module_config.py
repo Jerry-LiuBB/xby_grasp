@@ -17,7 +17,9 @@ DEFAULT_MODULE_CONFIG = {
     "grasp.move_speed_percent": 30,
     "grasp.grasp_speed_percent": 20,
     "task.default_timeout_ms": 60000,
-    "light.max_brightness": 100,
+    # The confirmed light controller is switch-only.  Keep the capability in
+    # the config response so a frontend can discover it without guessing.
+    "light.brightness_supported": False,
 }
 
 
@@ -68,16 +70,30 @@ class ModuleConfig:
         return updated, rejected
 
 
-def validate_light_command(payload, max_brightness):
+def validate_light_command(payload, max_brightness=100, supports_brightness=False):
     """Validate a light control payload. Returns (error, changes).
 
-    Exactly one of the two is None. `changes` is {"on": bool, "brightness": int}
-    containing only the fields present in the payload.
+    The confirmed hardware supports on/off only.  A brightness field is
+    rejected explicitly instead of being silently ignored, which prevents the
+    frontend from believing a dimming command was applied.
     """
     if not isinstance(payload, dict):
         return {"accepted": False, "code": "invalid_light_command", "message": "payload must be an object"}, None
+    unknown = set(payload) - {"on", "brightness"}
+    if unknown:
+        return {
+            "accepted": False,
+            "code": "invalid_light_command",
+            "message": f"unsupported light fields: {', '.join(sorted(unknown))}",
+        }, None
     changes = {}
     if "brightness" in payload:
+        if not supports_brightness:
+            return {
+                "accepted": False,
+                "code": "brightness_unsupported",
+                "message": "the confirmed light controller supports on/off only",
+            }, None
         try:
             brightness = int(payload["brightness"])
         except (TypeError, ValueError):
@@ -101,4 +117,10 @@ def validate_light_command(payload, max_brightness):
                 "message": "on must be a boolean",
             }, None
         changes["on"] = payload["on"]
+    if not changes:
+        return {
+            "accepted": False,
+            "code": "invalid_light_command",
+            "message": "payload must contain the boolean field 'on'",
+        }, None
     return None, changes

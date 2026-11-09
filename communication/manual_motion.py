@@ -43,6 +43,13 @@ def validate_mode_switch(requested, current_mode, current_task_id, system_state,
             "mode": current_mode,
             "message": "stop or finish the active task before switching mode",
         }
+    if system_state == "manual_moving":
+        return None, {
+            "accepted": False,
+            "code": "motion_active",
+            "mode": current_mode,
+            "message": "wait for the active manual motion before switching mode",
+        }
     if system_state == "emergency_stop":
         return None, {
             "accepted": False,

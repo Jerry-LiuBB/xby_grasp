@@ -111,15 +111,24 @@ class TargetRecognitionMqttService:
             self.publish(self.topics.mode_response, response_envelope(request, payload), qos=1)
             self.publish_status(retain=True)
         elif topic == self.topics.manual_joint_request:
+            block = request.payload.get("block", True)
             payload = self.runtime.manual_joint_move(
                 joints=request.payload.get("joints"),
                 speed=request.payload.get("speed_percent", 10),
                 joint_unit=request.payload.get("joint_unit", "deg"),
                 blend_radius=request.payload.get("blend_radius_percent", 0),
-                block=request.payload.get("block", True),
+                block=block,
             )
             self.publish(self.topics.manual_joint_response, response_envelope(request, payload), qos=1)
             self.publish_status(retain=True)
+            if payload.get("accepted") and block is False:
+                timeout_ms = request.payload.get("timeout_ms", 30000)
+                threading.Thread(
+                    target=self._wait_manual_motion,
+                    args=(request, timeout_ms),
+                    name=f"manual-motion-{request.message_id[:8]}",
+                    daemon=True,
+                ).start()
         elif topic == self.topics.status_get:
             self.publish_status(correlation_id=request.message_id, retain=True)
         elif topic == self.topics.recognize_request:
@@ -214,6 +223,56 @@ class TargetRecognitionMqttService:
             },
         )
         self.publish(self.topics.task_progress, envelope, qos=0)
+
+    def _wait_manual_motion(self, request: MqttEnvelope, timeout_ms: Any) -> None:
+        """Publish the confirmed completion event for ``block=false`` moves."""
+        try:
+            timeout_s = max(0.1, float(timeout_ms) / 1000.0)
+        except (TypeError, ValueError):
+            timeout_s = 30.0
+
+        try:
+            if not hasattr(self.runtime, "wait_manual_motion"):
+                result = {
+                    "success": False,
+                    "robot_result": "failed",
+                    "code": "async_motion_unsupported",
+                    "message": "runtime does not provide asynchronous motion monitoring",
+                }
+            else:
+                result = self.runtime.wait_manual_motion(timeout_s=timeout_s)
+        except Exception as exc:  # pragma: no cover - defensive hardware boundary
+            LOGGER.exception("manual motion monitor failed")
+            result = {
+                "success": False,
+                "robot_result": "failed",
+                "code": "motion_failed",
+                "message": str(exc),
+            }
+
+        success = bool(result.get("success"))
+        payload = {
+            "event": "manual_motion_completed",
+            "command_id": request.payload.get("command_id"),
+            "status": "completed" if success else "failed",
+            "robot_result": "completed" if success else "failed",
+            "accepted": success,
+            "current_joints": result.get("current_joints"),
+        }
+        if not success:
+            payload["code"] = result.get("code", "motion_failed")
+            payload["message"] = result.get("message", "manual motion failed")
+
+        envelope = MqttEnvelope(
+            source="target_recognition",
+            target="frontend",
+            module_id=self.module_id,
+            message_type="event",
+            correlation_id=request.message_id,
+            payload=payload,
+        )
+        self.publish(self.topics.event, envelope, qos=0)
+        self.publish_status(retain=True)
 
     def publish_alarm(self, payload: Dict[str, Any]) -> None:
         envelope = MqttEnvelope(

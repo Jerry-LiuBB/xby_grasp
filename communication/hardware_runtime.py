@@ -11,8 +11,10 @@ from .manual_motion import (
 from .module_config import ModuleConfig, validate_light_command
 
 try:
-    from config.config import GRASP_CONFIG, MODE_CONFIG, OBJECT_CONFIG
+    from config.config import CAN_GATEWAY_CONFIG, CAMERA_CONFIG, GRASP_CONFIG, MODE_CONFIG, OBJECT_CONFIG
 except ImportError:  # pragma: no cover - keep module importable outside project scripts
+    CAN_GATEWAY_CONFIG = {"enabled": False}
+    CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
     GRASP_CONFIG = {}
     OBJECT_CONFIG = {}
     MODE_CONFIG = {}
@@ -27,11 +29,11 @@ class HardwareRecognitionRuntime:
     Robotic_Arm SDK) are imported lazily so this module can be imported safely
     on any machine.
 
-    The global camera (感知相机) and light device are optional injectables:
-    they are initialized when provided and reported as offline otherwise.
-    A global camera must implement `locate(color_image) -> {"position": {...},
-    "confidence": float} | None`; a light device must implement
-    `set_light(on: bool, brightness: int) -> bool`.
+    The global camera, CAN-backed gripper gateway, and CAN-backed light gateway
+    are optional injectables.  The confirmed hardware integration exposes the
+    gripper and light through a supplier MQTT-to-CAN gateway, so this runtime
+    no longer creates the old direct TCP gripper client by default.  A light
+    device must implement `set_light(on: bool) -> bool`.
     """
 
     def __init__(
@@ -52,7 +54,12 @@ class HardwareRecognitionRuntime:
         self.current_task_id: Optional[str] = None
         self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
         self.last_manual_motion: Optional[Dict[str, Any]] = None
-        self.light_state = {"online": False, "on": False, "brightness": 0}
+        self.light_state = {
+            "online": False,
+            "on": False,
+            "brightness_supported": False,
+            "brightness": None,
+        }
         self._lock = threading.RLock()
         self.started_at = time.monotonic()
 
@@ -65,6 +72,8 @@ class HardwareRecognitionRuntime:
         self._light_device = light_device
         self._device_errors: Dict[str, str] = {}
         self._robot_connected = False
+        self._gripper_connected = False
+        self._pending_manual_motion: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------
     # device wiring (lazy imports keep this module light)
@@ -89,13 +98,59 @@ class HardwareRecognitionRuntime:
     def _ensure_gripper(self) -> bool:
         if self._gripper is not None:
             return True
-        try:
-            from gripper.gripper import Gripper
-        except Exception as exc:  # pragma: no cover
-            self._device_errors["gripper"] = str(exc)
+        gateway = CAN_GATEWAY_CONFIG
+        if gateway.get("enabled"):
+            try:
+                from communication.can_gateway import CanMqttGripper, MqttCanTransport
+
+                transport = MqttCanTransport(
+                    host=gateway["host"],
+                    port=gateway["port"],
+                    command_topic=gateway.get("gripper_command_topic"),
+                    response_topic=gateway.get("gripper_response_topic"),
+                    device="gripper",
+                    username=gateway.get("username"),
+                    password=gateway.get("password"),
+                    keepalive_s=gateway.get("keepalive_s", 30),
+                    timeout_s=gateway.get("response_timeout_s", 5.0),
+                )
+                self._gripper = CanMqttGripper(transport)
+                return True
+            except Exception as exc:  # pragma: no cover - hardware boundary
+                self._device_errors["gripper"] = str(exc)
+                return False
+        self._device_errors["gripper"] = (
+            "CAN gripper gateway is not configured; inject a gateway adapter "
+            "that implements connect(), open(), close(), and disconnect()"
+        )
+        return False
+
+    def _ensure_light(self) -> bool:
+        if self._light_device is not None:
+            return True
+        gateway = CAN_GATEWAY_CONFIG
+        if not gateway.get("enabled"):
+            self._device_errors["light"] = "CAN light gateway is not configured"
             return False
-        self._gripper = Gripper()
-        return True
+        try:
+            from communication.can_gateway import CanMqttLight, MqttCanTransport
+
+            transport = MqttCanTransport(
+                host=gateway["host"],
+                port=gateway["port"],
+                command_topic=gateway.get("light_command_topic"),
+                response_topic=gateway.get("light_response_topic"),
+                device="light",
+                username=gateway.get("username"),
+                password=gateway.get("password"),
+                keepalive_s=gateway.get("keepalive_s", 30),
+                timeout_s=gateway.get("response_timeout_s", 5.0),
+            )
+            self._light_device = CanMqttLight(transport)
+            return True
+        except Exception as exc:  # pragma: no cover - hardware boundary
+            self._device_errors["light"] = str(exc)
+            return False
 
     def _ensure_camera(self) -> bool:
         if self._camera is not None:
@@ -141,12 +196,18 @@ class HardwareRecognitionRuntime:
 
         gripper_ok = True
         if self._ensure_gripper():
-            if not self._gripper.connect():
+            try:
+                gripper_connected = bool(self._gripper.connect())
+            except Exception as exc:
+                gripper_connected = False
+                self._device_errors["gripper"] = str(exc)
+            if not gripper_connected:
                 gripper_ok = False
-                errors["gripper"] = "connect failed"
+                errors["gripper"] = self._device_errors.get("gripper", "connect failed")
             else:
-                self._gripper.set_rm_plus_mode(115200)
+                self._gripper_connected = True
         else:
+            gripper_ok = False
             errors["gripper"] = self._device_errors.get("gripper", "import failed")
 
         camera_ok = True
@@ -170,11 +231,20 @@ class HardwareRecognitionRuntime:
         else:
             errors["global_camera"] = "global camera device not provided (multi-source fusion disabled)"
 
-        if self._light_device is not None:
-            self.light_state["online"] = True
-            self._device_errors.pop("light", None)
+        light_ok = False
+        if self._ensure_light():
+            try:
+                light_ok = bool(self._light_device.connect()) if hasattr(self._light_device, "connect") else True
+            except Exception as exc:
+                self._device_errors["light"] = str(exc)
+                light_ok = False
+            if light_ok:
+                self.light_state["online"] = True
+                self._device_errors.pop("light", None)
+            else:
+                errors["light"] = self._device_errors.get("light", "light gateway connection failed")
         else:
-            errors["light"] = "light device not provided"
+            errors["light"] = self._device_errors.get("light", "light device not provided")
 
         self._device_errors = errors
         return {
@@ -183,7 +253,7 @@ class HardwareRecognitionRuntime:
             "camera_ok": camera_ok,
             "detector_ok": detector_ok,
             "global_camera_ok": self._global_camera is not None,
-            "light_ok": self._light_device is not None,
+            "light_ok": light_ok,
             "errors": errors,
         }
 
@@ -196,6 +266,15 @@ class HardwareRecognitionRuntime:
                 "success": False,
                 "failure_reason": "not_initialized",
                 "message": "send control initialize before running automatic tasks",
+            }
+        if task_type in {"grasp", "hole_grasp"} and not self._gripper_connected:
+            return {
+                "task_id": task_id,
+                "task_type": task_type,
+                "status": "rejected",
+                "success": False,
+                "failure_reason": "gripper_failed",
+                "message": "inject the confirmed MQTT-to-CAN gripper gateway before grasping",
             }
         return None
 
@@ -285,9 +364,8 @@ class HardwareRecognitionRuntime:
                 "code": "motion_failed",
                 "message": str(exc),
             }
-        self.system_state = "idle"
-
         if not ok:
+            self.system_state = "idle"
             return {
                 "accepted": False,
                 "code": "motion_failed",
@@ -300,15 +378,76 @@ class HardwareRecognitionRuntime:
 
         with self._lock:
             self.last_manual_motion = {**command, "block": bool(block)}
+            if block:
+                self._pending_manual_motion = None
+                self.system_state = "idle"
+            else:
+                # The SDK has accepted the command but the movement is still
+                # running.  mqtt_service waits for this state to finish and
+                # publishes manual_motion_completed on up/event.
+                target_deg = list(command["joints"])
+                if command["joint_unit"] == "rad":
+                    target_deg = [value * 180.0 / 3.141592653589793 for value in target_deg]
+                self._pending_manual_motion = {
+                    "target_joints_deg": target_deg,
+                    "started_at": time.monotonic(),
+                }
 
         return {
             "accepted": True,
             "code": "ok",
             "mode": self.operation_mode,
-            "robot_result": "completed",
+            "robot_result": "completed" if block else "accepted",
             "joints": command["joints"],
             "joint_unit": command["joint_unit"],
             "speed_percent": command["speed_percent"],
+            "current_joints": list(self.current_joints),
+        }
+
+    def wait_manual_motion(self, timeout_s: float = 30.0) -> Dict[str, Any]:
+        """Wait for a non-blocking RealMan movej to reach its target.
+
+        The RealMan SDK's non-blocking call only acknowledges dispatch.  The
+        runtime therefore polls the controller's joint readback and emits the
+        completion event when all joints are within a small tolerance.
+        """
+        pending = self._pending_manual_motion
+        if pending is None:
+            return {
+                "success": True,
+                "robot_result": "completed",
+                "current_joints": list(self.current_joints),
+            }
+
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        target = pending["target_joints_deg"]
+        try:
+            while time.monotonic() < deadline:
+                current = self._robot.get_current_joint() if self._robot is not None else None
+                if current:
+                    self.current_joints = [float(value) for value in current[: len(self.current_joints)]]
+                    if len(self.current_joints) == len(target) and max(
+                        abs(a - b) for a, b in zip(self.current_joints, target)
+                    ) <= 0.5:
+                        self._pending_manual_motion = None
+                        self.system_state = "idle"
+                        return {
+                            "success": True,
+                            "robot_result": "completed",
+                            "current_joints": list(self.current_joints),
+                        }
+                time.sleep(0.05)
+        except Exception as exc:
+            self._pending_manual_motion = None
+            self.system_state = "idle"
+            return {"success": False, "robot_result": "failed", "message": str(exc)}
+
+        self._pending_manual_motion = None
+        self.system_state = "idle"
+        return {
+            "success": False,
+            "robot_result": "failed",
+            "message": "manual motion completion timed out",
             "current_joints": list(self.current_joints),
         }
 
@@ -320,14 +459,17 @@ class HardwareRecognitionRuntime:
             return self.set_mode(parameters.get("mode"))
         if command == "initialize":
             result = self.initialize()
-            self.system_state = "idle" if result["robot_ok"] else "fault"
+            required_ok = all(
+                result[key] for key in ("robot_ok", "gripper_ok", "camera_ok", "detector_ok")
+            )
+            self.system_state = "idle" if required_ok else "fault"
             return {
-                "accepted": result["robot_ok"],
+                "accepted": required_ok,
                 "command": command,
                 "status": self.system_state,
                 "mode": self.operation_mode,
-                "code": "ok" if result["robot_ok"] else "init_failed",
-                "message": "hardware initialized" if result["robot_ok"] else "hardware init incomplete",
+                "code": "ok" if required_ok else "init_failed",
+                "message": "hardware initialized" if required_ok else "hardware init incomplete",
                 "devices": result,
                 "parameters": parameters,
             }
@@ -393,27 +535,26 @@ class HardwareRecognitionRuntime:
         return self.module_config.apply(updates)
 
     def light_control(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        max_brightness = int(self.module_config.get("light.max_brightness", 100))
-        error, changes = validate_light_command(payload, max_brightness)
+        error, changes = validate_light_command(payload, supports_brightness=False)
         if error:
             return error
 
         if self._light_device is not None:
             on = changes.get("on", self.light_state["on"])
-            brightness = changes.get("brightness", self.light_state["brightness"])
             try:
-                ok = self._light_device.set_light(on, brightness)
+                ok = self._light_device.set_light(on)
             except Exception as exc:
                 return {"accepted": False, "code": "light_device_error", "message": str(exc)}
             if not ok:
                 return {"accepted": False, "code": "light_device_error", "message": "light device rejected the command"}
-            self.light_state.update({"online": True, "on": on, "brightness": brightness})
+            self.light_state.update({"online": True, "on": on})
         else:
             # No physical light device wired yet: keep and report the requested
             # state so the frontend can validate its control path.
             self.light_state.update(changes)
             self.light_state.setdefault("on", False)
-            self.light_state.setdefault("brightness", 0)
+            self.light_state["brightness_supported"] = False
+            self.light_state["brightness"] = None
             self.light_state["online"] = False
 
         return {
@@ -456,15 +597,21 @@ class HardwareRecognitionRuntime:
                 "depth_camera": {
                     "online": self._camera is not None,
                     "state": "ready" if self._camera is not None else "offline",
+                    "width": CAMERA_CONFIG.get("width", 848),
+                    "height": CAMERA_CONFIG.get("height", 480),
+                    "fps": CAMERA_CONFIG.get("fps", 90),
+                    "depth_fps": CAMERA_CONFIG.get("depth_fps", CAMERA_CONFIG.get("fps", 90)),
+                    "color_fps": CAMERA_CONFIG.get("color_fps", CAMERA_CONFIG.get("fps", 90)),
                 },
                 "global_camera": {
                     "online": self._global_camera is not None,
                     "state": "ready" if self._global_camera is not None else "offline",
                 },
                 "light": {
-                    "online": self._light_device is not None,
-                    "state": "ready" if self._light_device is not None else "offline",
+                    "online": self.light_state["online"],
+                    "state": "ready" if self.light_state["online"] else "offline",
                     "on": self.light_state["on"],
+                    "brightness_supported": False,
                     "brightness": self.light_state["brightness"],
                 },
                 "robot_arm": {
@@ -475,8 +622,8 @@ class HardwareRecognitionRuntime:
                     "fault": "robot_arm" in self._device_errors,
                 },
                 "gripper": {
-                    "online": self._gripper is not None,
-                    "state": "ready" if self._gripper is not None else "offline",
+                    "online": self._gripper_connected,
+                    "state": "ready" if self._gripper_connected else "offline",
                     "fault": "gripper" in self._device_errors,
                 },
             },
