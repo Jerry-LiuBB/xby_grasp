@@ -3,11 +3,30 @@ import numpy as np
 import os
 import json
 import sys
+import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config.config import TRAIN_CONFIG, DETECTRON2_CONFIG
 from dataset.custom_dataset import CustomDataset
+
+
+def read_image_unicode(path, flags=cv2.IMREAD_COLOR):
+    """Read images through Python so Windows Unicode paths work."""
+    image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), flags)
+    if image is None:
+        raise IOError(f"Failed to read image: {path}")
+    return image
+
+
+def write_image_unicode(path, image):
+    ok, encoded = cv2.imencode(os.path.splitext(path)[1], image)
+    if not ok:
+        raise IOError(f"Failed to encode image: {path}")
+    temporary_path = path + ".tmp"
+    with open(temporary_path, "wb") as image_file:
+        image_file.write(encoded.tobytes())
+    os.replace(temporary_path, path)
 
 
 class LabelTool:
@@ -25,8 +44,10 @@ class LabelTool:
         self.brush_size = 5
         self.brush_color = (0, 255, 0)
         self.current_category_id = 0
+        self.drag_position = None
+        self.status_text = "Ready"
 
-    def load_images(self, image_dir=None):
+    def load_images(self, image_dir=None, start_index=0):
         if image_dir is None:
             image_dir = self.dataset.image_dir
 
@@ -39,31 +60,30 @@ class LabelTool:
                 self.image_list.append(os.path.join(image_dir, filename))
 
         if self.image_list:
-            self.current_index = 0
-            self.load_image(self.image_list[0])
+            self.current_index = max(0, min(start_index, len(self.image_list) - 1))
+            self.load_image(self.image_list[self.current_index])
             print(f"Loaded {len(self.image_list)} images")
         else:
             print("No images found")
 
     def load_image(self, image_path):
-        self.image = cv2.imread(image_path)
-        if self.image is None:
-            print(f"Failed to load image: {image_path}")
-            return
+        self.image = read_image_unicode(image_path)
 
         self.original_image = self.image.copy()
         self.mask = np.zeros(self.image.shape[:2], dtype=np.uint8)
         self.annotations = []
         self.current_bbox = []
+        self.drag_position = None
+        self.status_text = "Ready"
 
         image_name = os.path.basename(image_path)
         mask_path = self.dataset.get_mask_path(image_name)
         if os.path.exists(mask_path):
-            self.mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+            self.mask = read_image_unicode(mask_path, cv2.IMREAD_GRAYSCALE)
 
-        json_file = os.path.join(TRAIN_CONFIG["dataset_dir"], "train.json")
+        json_file = os.path.join(self.dataset.dataset_dir, "train.json")
         if os.path.exists(json_file):
-            with open(json_file, "r") as f:
+            with open(json_file, "r", encoding="utf-8") as f:
                 dataset_dicts = json.load(f)
             for record in dataset_dicts:
                 if record["file_name"] == image_name:
@@ -73,7 +93,7 @@ class LabelTool:
         self.update_display()
 
     def update_display(self):
-        display = self.image.copy()
+        display = self.original_image.copy()
 
         if self.mask is not None:
             mask_color = np.zeros_like(display)
@@ -84,9 +104,19 @@ class LabelTool:
             bbox = annotation["bbox"]
             x1, y1, x2, y2 = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
             cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            class_name = DETECTRON2_CONFIG["class_names"][annotation["category_id"]]
+            cv2.putText(display, class_name, (x1, max(20, y1 - 7)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
-        if len(self.current_bbox) == 2:
-            cv2.rectangle(display, tuple(self.current_bbox[0]), tuple(self.current_bbox[1]), (0, 0, 255), 2)
+        if self.drawing and self.current_bbox and self.drag_position is not None:
+            cv2.rectangle(display, self.current_bbox[0], self.drag_position, (0, 0, 255), 2)
+
+        filename = os.path.basename(self.image_list[self.current_index]) if self.image_list else ""
+        cv2.putText(display, f"{self.current_index + 1}/{len(self.image_list)} {filename} | N: Next P: Prev S: Save D: Delete Q: Quit",
+                    (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1)
+        selected_class = DETECTRON2_CONFIG["class_names"][self.current_category_id]
+        cv2.putText(display, f"Class: {selected_class} | Boxes: {len(self.annotations)} | {self.status_text}",
+                    (8, display.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
         cv2.imshow(self.window_name, display)
 
@@ -94,32 +124,37 @@ class LabelTool:
         if event == cv2.EVENT_LBUTTONDOWN:
             self.drawing = True
             self.current_bbox = [(x, y)]
+            self.drag_position = (x, y)
         elif event == cv2.EVENT_MOUSEMOVE:
             if self.drawing:
-                self.image = self.original_image.copy()
-                if len(self.current_bbox) == 1:
-                    cv2.rectangle(self.image, tuple(self.current_bbox[0]), (x, y), (0, 0, 255), 2)
+                self.drag_position = (x, y)
                 self.update_display()
         elif event == cv2.EVENT_LBUTTONUP:
             if self.drawing:
                 self.drawing = False
                 self.current_bbox.append((x, y))
                 if self.current_bbox[0] != self.current_bbox[1]:
-                    x1, y1 = min(self.current_bbox[0][0], self.current_bbox[1][0]), min(self.current_bbox[0][1], self.current_bbox[1][1])
-                    x2, y2 = max(self.current_bbox[0][0], self.current_bbox[1][0]), max(self.current_bbox[0][1], self.current_bbox[1][1])
+                    height, width = self.image.shape[:2]
+                    x1 = max(0, min(width, min(self.current_bbox[0][0], x)))
+                    y1 = max(0, min(height, min(self.current_bbox[0][1], y)))
+                    x2 = max(0, min(width, max(self.current_bbox[0][0], x)))
+                    y2 = max(0, min(height, max(self.current_bbox[0][1], y)))
 
                     annotation = {
                         "bbox": [x1, y1, x2, y2],
                         "bbox_mode": 0,
                         "category_id": self.current_category_id,
                     }
-                    self.annotations.append(annotation)
+                    if x2 > x1 and y2 > y1:
+                        self.annotations.append(annotation)
+                        self.status_text = "Modified - S to save"
 
                     mask_region = self.mask[y1:y2, x1:x2]
                     if np.any(mask_region > 0):
                         annotation["segmentation"] = self._mask_to_segmentation(x1, y1, x2, y2)
 
                 self.current_bbox = []
+                self.drag_position = None
                 self.update_display()
         elif event == cv2.EVENT_RBUTTONDOWN:
             self._draw_mask(x, y)
@@ -158,9 +193,9 @@ class LabelTool:
                 "annotations": self.annotations,
             }
 
-            json_file = os.path.join(TRAIN_CONFIG["dataset_dir"], "train.json")
+            json_file = os.path.join(self.dataset.dataset_dir, "train.json")
             if os.path.exists(json_file):
-                with open(json_file, "r") as f:
+                with open(json_file, "r", encoding="utf-8") as f:
                     dataset_dicts = json.load(f)
 
                 existing_idx = None
@@ -176,13 +211,17 @@ class LabelTool:
             else:
                 dataset_dicts = [record]
 
-            with open(json_file, "w") as f:
-                json.dump(dataset_dicts, f, indent=2)
-
             mask_path = self.dataset.get_mask_path(image_name)
-            cv2.imwrite(mask_path, self.mask)
+            write_image_unicode(mask_path, self.mask)
 
-            print(f"Saved annotation for {image_name}")
+            temporary_json = json_file + ".tmp"
+            with open(temporary_json, "w", encoding="utf-8") as f:
+                json.dump(dataset_dicts, f, indent=2, ensure_ascii=False)
+            os.replace(temporary_json, json_file)
+
+            self.status_text = "Saved"
+            self.update_display()
+            print(f"Saved annotation for {image_name}: {len(self.annotations)} boxes", flush=True)
 
     def next_image(self):
         if self.current_index < len(self.image_list) - 1:
@@ -205,6 +244,7 @@ class LabelTool:
     def delete_annotation(self):
         if self.annotations:
             self.annotations.pop()
+            self.status_text = "Modified - S to save"
             self.update_display()
             print("Deleted last annotation")
 
@@ -213,7 +253,7 @@ class LabelTool:
         self.update_display()
         print("Mask cleared")
 
-    def run(self):
+    def run(self, image_dir=None, start_index=0):
         cv2.namedWindow(self.window_name)
         cv2.setMouseCallback(self.window_name, self.mouse_callback)
 
@@ -229,10 +269,19 @@ class LabelTool:
         print("q: Quit")
         print("\nLoading images...")
 
-        self.load_images()
+        self.load_images(image_dir, start_index)
+        if not self.image_list:
+            cv2.destroyAllWindows()
+            return
 
         while True:
             key = cv2.waitKey(1) & 0xFF
+            if ord('A') <= key <= ord('Z'):
+                key += ord('a') - ord('A')
+
+            if cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1:
+                self.save_annotation()
+                break
 
             if key == ord('n'):
                 self.next_image()
@@ -247,9 +296,10 @@ class LabelTool:
                 names = DETECTRON2_CONFIG["class_names"]
                 if self.current_category_id < len(names):
                     print(f"Selected class: {names[self.current_category_id]}")
+                self.update_display()
             elif key == ord('s'):
                 self.save_annotation()
-            elif key == ord('q'):
+            elif key in (ord('q'), 27):
                 self.save_annotation()
                 print("Quitting...")
                 break
@@ -257,12 +307,38 @@ class LabelTool:
         cv2.destroyAllWindows()
 
 
+def save_capture_pair(color_image, depth_image, color_path, depth_path):
+    """Write a color/depth pair to Unicode paths without overwriting data."""
+    encoded_images = []
+    for image, path in ((color_image, color_path), (depth_image, depth_path)):
+        extension = os.path.splitext(path)[1]
+        ok, encoded = cv2.imencode(extension, image)
+        if not ok:
+            raise IOError(f"Failed to encode {path}")
+        encoded_images.append((path, encoded.tobytes()))
+
+    created_paths = []
+    try:
+        for path, data in encoded_images:
+            # Python handles Windows Unicode paths; OpenCV imwrite may silently
+            # return False for paths containing Chinese characters.
+            with open(path, "xb") as image_file:
+                created_paths.append(path)
+                image_file.write(data)
+    except Exception:
+        for path in created_paths:
+            os.remove(path)
+        raise
+
+
 def collect_images_from_camera(output_dir=None):
+    camera = None
     try:
         from camera.realsense_camera import RealSenseCamera
 
         if output_dir is None:
             output_dir = os.path.join(TRAIN_CONFIG["dataset_dir"], "images")
+        output_dir = os.path.abspath(output_dir)
 
         os.makedirs(output_dir, exist_ok=True)
         depth_dir = os.path.join(os.path.dirname(output_dir), "depth")
@@ -277,35 +353,69 @@ def collect_images_from_camera(output_dir=None):
         print(f"Depth scale: {depth_scale} m/unit")
 
         print("Collecting images from camera...")
-        print("Press 's' to save image, 'q' to quit")
+        print(f"Color images: {output_dir}")
+        print(f"Depth images: {depth_dir}")
+        print("Press S or SPACE to save an image pair, Q or ESC to quit")
+
+        existing_indices = []
+        for directory in (output_dir, depth_dir):
+            for name in os.listdir(directory):
+                stem, extension = os.path.splitext(name)
+                if stem.startswith("image_") and stem[6:].isdigit() and extension.lower() in (".jpg", ".png"):
+                    existing_indices.append(int(stem[6:]))
+        next_index = max(existing_indices, default=-1) + 1
 
         count = 0
+        feedback = ""
+        feedback_until = 0.0
+        feedback_color = (0, 255, 0)
         while True:
             color_image, depth_image, _ = camera.get_frames()
 
             if color_image is not None:
-                cv2.imshow("Camera", color_image)
+                display = color_image.copy()
+                cv2.putText(display, "S / SPACE: Save    Q / ESC: Quit", (12, 28),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                cv2.putText(display, f"Saved this session: {count}", (12, 56),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                if time.monotonic() < feedback_until:
+                    cv2.putText(display, feedback, (12, 84),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, feedback_color, 2)
+                cv2.imshow("Camera", display)
 
             key = cv2.waitKey(1) & 0xFF
 
-            if key == ord('s') and color_image is not None and depth_image is not None:
-                filename = f"image_{count:04d}.jpg"
-                cv2.imwrite(os.path.join(output_dir, filename), color_image)
-                depth_filename = f"image_{count:04d}.png"
-                cv2.imwrite(os.path.join(depth_dir, depth_filename), depth_image)
-                print(f"Saved {filename} and depth/{depth_filename}")
-                count += 1
-            elif key == ord('q'):
+            if key in (ord('s'), ord('S'), ord(' ')) and color_image is not None and depth_image is not None:
+                filename = f"image_{next_index:04d}.jpg"
+                depth_filename = f"image_{next_index:04d}.png"
+                try:
+                    save_capture_pair(color_image, depth_image,
+                                      os.path.join(output_dir, filename),
+                                      os.path.join(depth_dir, depth_filename))
+                except Exception as exc:
+                    feedback = "Save failed - check capture log"
+                    feedback_color = (0, 0, 255)
+                    print(f"Save failed: {exc}", flush=True)
+                else:
+                    print(f"Saved {filename} and depth/{depth_filename}", flush=True)
+                    count += 1
+                    next_index += 1
+                    feedback = f"Saved {filename} + depth PNG"
+                    feedback_color = (0, 255, 0)
+                feedback_until = time.monotonic() + 3.0
+            elif key in (ord('q'), ord('Q'), 27):
                 break
 
-        camera.stop()
-        cv2.destroyAllWindows()
         print(f"Collected {count} images")
 
     except ImportError:
         print("RealSense camera module not available")
     except Exception as e:
         print(f"Error collecting images: {e}")
+    finally:
+        if camera is not None:
+            camera.stop()
+        cv2.destroyAllWindows()
 
 
 def main():
@@ -313,14 +423,13 @@ def main():
     parser = argparse.ArgumentParser(description="Label Tool for custom dataset")
     parser.add_argument("--mode", choices=["label", "collect"], default="label", help="Mode")
     parser.add_argument("--image-dir", type=str, default=None, help="Directory with images to label")
+    parser.add_argument("--start-index", type=int, default=0, help="Image index to start labeling (zero-based)")
 
     args = parser.parse_args()
 
     if args.mode == "label":
         tool = LabelTool()
-        if args.image_dir:
-            tool.load_images(args.image_dir)
-        tool.run()
+        tool.run(image_dir=args.image_dir, start_index=args.start_index)
     elif args.mode == "collect":
         collect_images_from_camera(args.image_dir)
 

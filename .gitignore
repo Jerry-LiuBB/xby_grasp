@@ -1,0 +1,15 @@
+# Python runtime files
+__pycache__/
+*.py[cod]
+.venv*/
+
+# Local captures, annotations, and review outputs
+/dataset/images/
+/dataset/depth/
+/dataset/masks/
+/dataset/capture_logs/
+/dataset/review/
+/dataset/depth_scale.json
+/dataset/train.json
+/dataset/val.json
+/dataset/test.json

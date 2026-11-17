@@ -385,9 +385,13 @@ python scripts/run_hole_grasp_detection.py --image test.jpg --depth test_depth.p
 python tools/label_tool.py --mode collect
 ```
 
-按 `s` 键保存图像，按 `q` 键退出。采集的图像会保存到 `dataset/images/` 目录。
-同时会保存经过 D435 High Accuracy 预设和深度滤波后的原始深度帧到
-`dataset/depth/`，并在 `dataset/depth_scale.json` 记录设备实际 depth scale。
+点击相机预览窗口后，按 `S` 或空格保存一组彩色图和深度图，按 `Q` 或 `Esc` 退出。
+预览窗口会显示本次保存数量及保存成功或失败的提示。
+
+彩色图保存到 `dataset/images/`，经过 D435 High Accuracy 预设和深度滤波、对齐到彩色图的
+16 位深度图保存到 `dataset/depth/`。对应文件使用相同编号，例如 `image_0000.jpg`
+和 `image_0000.png`；`dataset/depth_scale.json` 记录设备实际 depth scale。
+保存支持 Windows 中文路径，重新启动后从已有最大编号继续，避免覆盖已有图像。
 
 #### 手动准备
 
@@ -399,20 +403,33 @@ python tools/label_tool.py --mode collect
 python tools/label_tool.py --mode label
 ```
 
+可以指定图像目录，并从指定索引开始标注（索引从 0 开始）：
+
+```bash
+python tools/label_tool.py --mode label --image-dir dataset/images --start-index 1
+```
+
+窗口显示当前图片序号、类别、目标框数量和保存状态。左键拖动创建目标框，
+需要重画时先按 `D` 删除最后一个框。切换图片时自动保存当前标注，快捷键支持大小写。
+
 标注工具使用说明：
 
 | 操作 | 说明 |
 |------|------|
 | 左键拖拽 | 绘制 bounding box |
 | 右键点击 | 绘制分割掩膜（可选） |
+| 1 / 2 | 选择 `sample_can` / `solid_sample` 类别 |
 | n | 下一张图像 |
 | p | 上一张图像 |
 | d | 删除最后一个标注 |
 | c | 清除掩膜 |
 | s | 保存当前标注 |
-| q | 退出并保存 |
+| q / Esc | 退出并保存 |
 
-标注数据会保存为 COCO 格式的 JSON 文件：`dataset/train.json`
+标注数据保存到 `dataset/train.json`，格式为 Detectron2 数据记录列表；
+目标框使用 `[x1, y1, x2, y2]` 像素坐标，`category_id` 从 0 开始。
+图像和掩膜支持 Windows 中文路径，JSON 使用 UTF-8 保存。
+采集图像、标注、深度比例文件和预览日志默认保留在本地，不纳入 Git 提交。
 
 ### 3. 数据集准备
 
