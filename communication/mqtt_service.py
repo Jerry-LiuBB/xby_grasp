@@ -30,6 +30,8 @@ class TargetRecognitionMqttService:
         self.heartbeat_interval_s = float(config.get("heartbeat_interval_s", 2.0))
         self._heartbeat_seq = 0
         self._stop_event = threading.Event()
+        self._automatic_lock = threading.Lock()
+        self._automatic_requests = {}
 
         client_id = config.get("client_id") or f"target-recognition-{self.module_id}"
         self.client = mqtt.Client(client_id=client_id, clean_session=bool(config.get("clean_session", True)))
@@ -65,11 +67,14 @@ class TargetRecognitionMqttService:
             while not self._stop_event.wait(self.heartbeat_interval_s):
                 self.publish_heartbeat()
         finally:
+            self.stop()
             self.client.loop_stop()
             self.client.disconnect()
 
     def stop(self) -> None:
         self._stop_event.set()
+        if getattr(self.runtime, "asynchronous_tasks", False):
+            self.runtime.control("stop", {})
 
     def _on_connect(self, client: Any, userdata: Any, flags: Dict[str, Any], rc: int) -> None:
         if rc != 0:
@@ -80,6 +85,8 @@ class TargetRecognitionMqttService:
 
     def _on_disconnect(self, client: Any, userdata: Any, rc: int) -> None:
         LOGGER.warning("MQTT disconnected with rc=%s", rc)
+        if getattr(self.runtime, "asynchronous_tasks", False):
+            self.runtime.control("stop", {})
 
     def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
         try:
@@ -98,7 +105,38 @@ class TargetRecognitionMqttService:
                 }
             )
 
-    def _dispatch(self, topic: str, request: MqttEnvelope) -> None:
+    def _dispatch(self, topic: str, request: MqttEnvelope, in_worker=False) -> None:
+        if (not in_worker and getattr(self.runtime, "asynchronous_tasks", False)
+                and topic in (self.topics.recognize_request, self.topics.grasp_request)):
+            # Keep MQTT control/stop callbacks responsive during blocking SDK
+            # moves. Repeated QoS1 tasks must not execute a second grasp.
+            key = request.payload.get("task_id") or request.message_id
+            if not isinstance(key, str):
+                raise ValueError("task_id must be a string")
+            if key in self._automatic_requests:
+                result = self._automatic_requests[key]
+                if result is None:
+                    result = {"task_id": key, "status": "running", "success": False, "failure_reason": "duplicate_task_in_progress"}
+                self.publish(self.topics.task_result, response_envelope(request, result, message_type="event"), qos=1)
+                return
+            if not self._automatic_lock.acquire(blocking=False):
+                result = {"task_id": key, "status": "rejected", "success": False, "failure_reason": "task_busy"}
+                self.publish(self.topics.task_result, response_envelope(request, result, message_type="event"), qos=1)
+                return
+            self._automatic_requests[key] = None
+            def run():
+                try:
+                    self._dispatch(topic, request, in_worker=True)
+                except Exception as exc:
+                    result = {"task_id": key, "status": "failed", "success": False, "failure_reason": str(exc)}
+                    self._automatic_requests[key] = result
+                    self.publish(self.topics.task_result, response_envelope(request, result, message_type="event"), qos=1)
+                finally:
+                    while len(self._automatic_requests) > 100:
+                        self._automatic_requests.pop(next(iter(self._automatic_requests)))
+                    self._automatic_lock.release()
+            threading.Thread(target=run, name=f"qr-task-{request.message_id[:8]}", daemon=True).start()
+            return
         if topic == self.topics.control_request:
             payload = self.runtime.control(
                 request.payload.get("command", ""),
@@ -134,14 +172,19 @@ class TargetRecognitionMqttService:
         elif topic == self.topics.recognize_request:
             self.publish_progress(request.payload.get("task_id"), "recognizing", 20, "目标识别")
             result = self.runtime.recognize(request.payload)
+            if in_worker:
+                self._automatic_requests[request.payload.get("task_id") or request.message_id] = result
             self.publish(self.topics.task_result, response_envelope(request, result, message_type="event"), qos=1)
             self.publish_status(retain=True)
         elif topic == self.topics.grasp_request:
             self.publish_progress(request.payload.get("task_id"), "recognizing", 20, "目标识别")
-            self.publish_progress(request.payload.get("task_id"), "locating", 40, "目标定位和多源融合")
-            self.publish_progress(request.payload.get("task_id"), "planning", 55, "抓取位姿和路径规划")
-            self.publish_progress(request.payload.get("task_id"), "moving", 75, "机械臂运动")
+            if not getattr(self.runtime, "asynchronous_tasks", False):
+                self.publish_progress(request.payload.get("task_id"), "locating", 40, "目标定位和多源融合")
+                self.publish_progress(request.payload.get("task_id"), "planning", 55, "抓取位姿和路径规划")
+                self.publish_progress(request.payload.get("task_id"), "moving", 75, "机械臂运动")
             result = self.runtime.grasp(request.payload)
+            if in_worker:
+                self._automatic_requests[request.payload.get("task_id") or request.message_id] = result
             self.publish(self.topics.task_result, response_envelope(request, result, message_type="event"), qos=1)
             self.publish_status(retain=True)
         elif topic == self.topics.task_control_request:

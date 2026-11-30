@@ -1,11 +1,17 @@
 # 机械臂视觉抓取工程
 
-基于 Detectron2 深度学习目标检测的机械臂视觉抓取系统，使用 RealSense D435 深度相机进行物体识别，通过 RealMan 机械臂控制接口和夹爪接口实现物体抓取。支持使用自定义数据集训练专属模型。
+使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供正面二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，通过各自标定的二维码到夹爪 TCP 变换抓取侧孔。相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
+
+二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。真实标定数据尚未配置，默认禁止自动抓取。
+
+完整步骤、尺寸测量、分罐型示教和 MQTT 接入见 [二维码抓取使用说明](docs/qr_grasp.md)。该路径使用 `pip install -r requirements-qr.txt`，不依赖 Detectron2 或模型训练。原模型识别和训练仍可通过 `--vision model` 使用。
 
 ## 项目概述
 
 本工程实现以下功能：
 - 使用 RealSense D435 相机采集彩色图像和深度图像
+- 普通二维码识别、位姿估计、末端手眼变换和双罐型独立抓取标定
+- 抓取前再次定位，以及取消、超时停止和 MQTT 重复任务处理
 - 使用 Detectron2 Mask R-CNN 模型进行物体检测和实例分割
 - 支持自定义数据集训练专属检测模型
 - 通过深度信息计算物体的三维坐标
@@ -28,9 +34,11 @@
 - Windows 10/11 或 Ubuntu 18.04+
 
 ### Python 版本
-- Python 3.9 ~ 3.11
+- 二维码路径：Python 3.9 ~ 3.12（本机已用 3.12 离线验证）；原训练环境建议 Python 3.9 ~ 3.11。
 
-### 依赖库
+### 原模型完整环境依赖库
+
+以下安装步骤面向原模型和训练环境；二维码方案按 [独立说明](docs/qr_grasp.md) 安装即可。
 ```
 numpy==1.26.4
 opencv-python==4.9.0.80
@@ -261,6 +269,8 @@ TRAIN_CONFIG = {
 python main.py
 ```
 
+默认打开二维码预览，不连接机械臂。原模型抓取程序使用 `python main.py --vision model`。
+
 ### 2.1 运行 MQTT 通信服务
 
 联调前先启动 MQTT Broker，例如本机 `127.0.0.1:1883`。目标识别模块侧启动：
@@ -273,10 +283,8 @@ python scripts/run_mqtt_service.py --host 127.0.0.1 --port 1883 --module-id trm-
 
 ```bash
 python examples/mqtt_frontend_demo.py --task initialize
-python examples/mqtt_frontend_demo.py --task recognize
-python examples/mqtt_frontend_demo.py --task hole_recognize
-python examples/mqtt_frontend_demo.py --task grasp
-python examples/mqtt_frontend_demo.py --task hole_grasp
+python examples/mqtt_frontend_demo.py --task recognize --target-id CAN_A
+python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 ```
 
 模式切换与手动关节控制（V0.3 新增）：
@@ -288,19 +296,21 @@ python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50
 
 # 切回自动模式后才能下发识别和抓取任务
 python examples/mqtt_frontend_demo.py --task set_auto
-python examples/mqtt_frontend_demo.py --task hole_grasp
+python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 ```
 
 联调阶段建议先用 mock 运行时（默认），走通消息回路后再连接真实机械臂：
 
 ```bash
 python scripts/run_mqtt_service.py --runtime mock      # 无硬件联调
-python scripts/run_mqtt_service.py --runtime hardware  # 真实 RealMan 机械臂
+python scripts/run_mqtt_service.py --runtime hardware --vision qr --qr-config config/qr_grasp.local.json
 ```
+
+原有 `hole_recognize`、`hole_grasp` 示例与模型流程需用 `--runtime hardware --vision model`。二维码运动参数来自本地 QR 配置，标定完成且显式启用运动后才允许抓取。
 
 接口定义见 `../docs/MQTT接口通信协议_V0.3.md`。
 
-### 3. 操作流程
+### 3. 原模型模式操作流程（--vision model）
 
 程序启动后会自动执行以下流程：
 
@@ -314,7 +324,7 @@ python scripts/run_mqtt_service.py --runtime hardware  # 真实 RealMan 机械�
 8. **抓取执行** - 控制机械臂执行抓取动作
 9. **释放物体** - 按 Enter 键释放物体，按 ESC 键退出
 
-### 4. 抓取流程详解
+### 4. 原模型模式抓取流程详解
 
 ```
 1. Open Gripper          - 张开夹爪

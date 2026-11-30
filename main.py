@@ -6,15 +6,15 @@ import numpy as np
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from camera.realsense_camera import RealSenseCamera
-from robot.realman_robot import RealManRobot
-from gripper.gripper import Gripper
-from vision.object_detection import ObjectDetector
-from utils.coordinate_transform import CoordinateTransform
 from config.config import GRASP_CONFIG, OBJECT_CONFIG, DEBUG_CONFIG
 
 
-def main():
+def legacy_main():
+    from camera.realsense_camera import RealSenseCamera
+    from robot.realman_robot import RealManRobot
+    from gripper.gripper import Gripper
+    from vision.object_detection import ObjectDetector
+    from utils.coordinate_transform import CoordinateTransform
     camera = RealSenseCamera()
     robot = RealManRobot()
     gripper = Gripper()
@@ -183,6 +183,22 @@ def main():
         robot.disconnect()
         camera.stop()
         cv2.destroyAllWindows()
+
+
+def main():
+    import argparse
+    from utils.qr_grasp import DEFAULT_QR_CONFIG
+    parser = argparse.ArgumentParser(description="QR can localization preview; use MQTT service for grasp commands")
+    parser.add_argument("--vision", choices=["qr", "model"], default="qr")
+    parser.add_argument("--qr-config", default=str(DEFAULT_QR_CONFIG))
+    args = parser.parse_args()
+    if args.vision == "model":
+        legacy_main()
+    else:
+        from scripts.qr_tool import preview
+        from types import SimpleNamespace
+        preview(SimpleNamespace(config=args.qr_config, image=None, robot=False, payload=None,
+                                observation_dir=os.path.join(os.path.dirname(__file__), "dataset", "qr_observations")))
 
 
 if __name__ == "__main__":

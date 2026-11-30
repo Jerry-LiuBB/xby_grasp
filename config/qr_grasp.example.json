@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "calibration_version": "unconfigured",
+  "robot_pose_frame": "tcp",
+  "T_flange_camera": null,
+  "T_flange_tcp": null,
+  "detector": {
+    "max_reprojection_error_px": 2.0,
+    "min_edge_px": 45,
+    "max_tilt_deg": 60,
+    "min_distance_m": 0.15,
+    "max_distance_m": 1.5,
+    "max_depth_error_m": 0.025,
+    "ambiguity_error_gap_px": 0.15,
+    "ambiguity_rotation_deg": 12
+  },
+  "motion": {
+    "enabled": false,
+    "workspace_min_m": null,
+    "workspace_max_m": null,
+    "move_speed_percent": 10,
+    "grasp_speed_percent": 5,
+    "settle_seconds": 0.5,
+    "stable_frame_count": 3,
+    "max_stability_translation_m": 0.003,
+    "max_stability_rotation_deg": 3,
+    "max_relocalization_translation_m": 0.015,
+    "max_relocalization_rotation_deg": 5,
+    "max_tcp_step_m": 0.3,
+    "max_tcp_rotation_deg": 60
+  },
+  "cans": {
+    "CAN_A": {
+      "can_type": "can_a",
+      "marker_size_m": 0.021724137931034484,
+      "size_verified": false,
+      "calibrated": false,
+      "T_marker_tcp": null,
+      "approach_offset_tcp_m": null,
+      "lift_offset_base_m": null,
+      "notes": "30 mm printed square including four-module quiet zone; measure the 21.724 mm symbol boundary after printing."
+    },
+    "CAN_B": {
+      "can_type": "can_b",
+      "marker_size_m": 0.021724137931034484,
+      "size_verified": false,
+      "calibrated": false,
+      "T_marker_tcp": null,
+      "approach_offset_tcp_m": null,
+      "lift_offset_base_m": null,
+      "notes": "Independent marker-to-TCP calibration for this can type."
+    }
+  }
+}

@@ -13,3 +13,6 @@ __pycache__/
 /dataset/train.json
 /dataset/val.json
 /dataset/test.json
+/dataset/qr_observations/
+/config/qr_grasp.local.json
+/config/*.bak

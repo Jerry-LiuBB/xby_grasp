@@ -107,6 +107,11 @@ class RealManRobot:
             return None
         return state.get("pose")
 
+    def stop_motion(self):
+        """Request the controller's arm stop, rather than changing speed defaults."""
+        self._ensure_connected()
+        return self._sdk_ok(self.arm.rm_set_arm_stop(), "rm_set_arm_stop")
+
     def get_current_joint(self):
         self._ensure_connected()
 

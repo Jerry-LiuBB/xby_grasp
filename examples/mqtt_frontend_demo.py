@@ -36,6 +36,7 @@ def main() -> None:
     )
     parser.add_argument("--joints", nargs=6, type=float, help="Six joint targets for manual_joint")
     parser.add_argument("--speed", type=int, default=10, help="Manual joint speed percent")
+    parser.add_argument("--target-id", help="QR payload, e.g. CAN_A or CAN_B, with the QR hardware backend")
     args = parser.parse_args()
 
     topics = TopicFactory(module_id=args.module_id)
@@ -75,8 +76,9 @@ def main() -> None:
     elif args.task in {"recognize", "hole_recognize"}:
         topic = topics.recognize_request
         payload = {
-            "task_id": f"task-{int(time.time())}",
+            "task_id": f"task-{uuid.uuid4()}",
             "task_type": args.task,
+            "target_id": args.target_id,
             "target_types": ["sample_can"],
             "recognition": {
                 "min_confidence": 0.7,
@@ -90,10 +92,10 @@ def main() -> None:
     elif args.task == "grasp":
         topic = topics.grasp_request
         payload = {
-            "task_id": f"task-{int(time.time())}",
+            "task_id": f"task-{uuid.uuid4()}",
             "task_type": "grasp",
             "target_type": "sample_can",
-            "target_id": None,
+            "target_id": args.target_id,
             "strategy": "auto",
             "grasp": {"approach_offset_m": 0.15, "lift_offset_m": 0.20, "speed_percent": 30},
             "timeout_ms": 60000,
@@ -101,10 +103,10 @@ def main() -> None:
     else:
         topic = topics.grasp_request
         payload = {
-            "task_id": f"task-{int(time.time())}",
+            "task_id": f"task-{uuid.uuid4()}",
             "task_type": "hole_grasp",
             "target_type": "sample_can",
-            "target_id": None,
+            "target_id": args.target_id,
             "strategy": "hole_pair",
             "grasp": {
                 "need_second_detection": True,

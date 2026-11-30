@@ -1,0 +1,20 @@
+{
+  "CAN_A": {
+    "filename": "can_1.png",
+    "printed_total_side_mm": 30,
+    "svg_filename": "can_1.svg",
+    "error_correction": "H",
+    "quiet_zone_modules": 4,
+    "symbol_modules": 21,
+    "nominal_marker_size_m": 0.021724137931034483
+  },
+  "CAN_B": {
+    "filename": "can_2.png",
+    "printed_total_side_mm": 30,
+    "svg_filename": "can_2.svg",
+    "error_correction": "H",
+    "quiet_zone_modules": 4,
+    "symbol_modules": 21,
+    "nominal_marker_size_m": 0.021724137931034483
+  }
+}

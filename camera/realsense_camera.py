@@ -5,18 +5,20 @@ from config.config import CAMERA_CONFIG
 
 
 class RealSenseCamera:
-    def __init__(self):
+    def __init__(self, color_size=None):
         self.pipeline = rs.pipeline()
         self.config = rs.config()
         self.colorizer = rs.colorizer()
         self.align = rs.align(rs.stream.color)
         self.intrinsics = None
+        self.color_intrinsics = None
         self.depth_scale = 0.001
         self.visual_preset = None
         self.spatial_filter = None
         self.temporal_filter = None
         self.hole_filling_filter = None
         self._initialized = False
+        self.color_size = color_size or (CAMERA_CONFIG["width"], CAMERA_CONFIG["height"])
 
     def init(self):
         self.config.enable_stream(
@@ -28,13 +30,14 @@ class RealSenseCamera:
         )
         self.config.enable_stream(
             rs.stream.color,
-            CAMERA_CONFIG["width"],
-            CAMERA_CONFIG["height"],
+            self.color_size[0],
+            self.color_size[1],
             rs.format.bgr8,
             CAMERA_CONFIG.get("color_fps", CAMERA_CONFIG["fps"]),
         )
 
         profile = self.pipeline.start(self.config)
+        self._initialized = True
         depth_sensor = profile.get_device().first_depth_sensor()
         self.depth_scale = float(depth_sensor.get_depth_scale())
         print(f"RealSense depth scale: {self.depth_scale} m/unit")
@@ -45,8 +48,11 @@ class RealSenseCamera:
 
         self.colorizer.set_option(rs.option.color_scheme, CAMERA_CONFIG["colorizer_scheme"])
 
-        depth_profile = rs.video_stream_profile(profile.get_stream(rs.stream.depth))
-        self.intrinsics = depth_profile.get_intrinsics()
+        color_profile = rs.video_stream_profile(profile.get_stream(rs.stream.color))
+        self.color_intrinsics = color_profile.get_intrinsics()
+        # get_frames() aligns depth into the color image; deprojection must use
+        # the corresponding color intrinsics, not the original depth sensor.
+        self.intrinsics = self.color_intrinsics
 
         for _ in range(5):
             self.pipeline.wait_for_frames()
@@ -175,6 +181,20 @@ class RealSenseCamera:
 
     def get_intrinsics(self):
         return self.intrinsics
+
+    def get_color_calibration(self):
+        if self.color_intrinsics is None:
+            raise RuntimeError("Camera not initialized")
+        intrinsics = self.color_intrinsics
+        if intrinsics.model not in (rs.distortion.none, rs.distortion.brown_conrady,
+                                     rs.distortion.modified_brown_conrady, rs.distortion.inverse_brown_conrady):
+            raise ValueError(f"Unsupported color distortion for OpenCV PnP: {intrinsics.model}")
+        return {
+            "width": intrinsics.width, "height": intrinsics.height,
+            "camera_matrix": [[intrinsics.fx, 0, intrinsics.ppx], [0, intrinsics.fy, intrinsics.ppy], [0, 0, 1]],
+            "distortion_coefficients": list(intrinsics.coeffs),
+            "distortion_model": str(intrinsics.model),
+        }
 
     def get_depth_scale(self):
         return self.depth_scale

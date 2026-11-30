@@ -7,6 +7,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from communication import TargetRecognitionMqttService
 from config.config import MODE_CONFIG, MQTT_CONFIG
+from utils.qr_grasp import DEFAULT_QR_CONFIG
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,11 +22,17 @@ def parse_args() -> argparse.Namespace:
         help="mock: hardware-free runtime for frontend联调; hardware: real RealMan arm and vision pipeline",
     )
     parser.add_argument("--log-level", default="INFO", help="Python logging level")
+    parser.add_argument("--vision", choices=["qr", "model"], default="qr", help="Real hardware vision backend")
+    parser.add_argument("--qr-config", default=str(DEFAULT_QR_CONFIG), help="QR geometry and hand-eye calibration JSON")
     return parser.parse_args()
 
 
 def build_runtime(args: argparse.Namespace):
     if args.runtime == "hardware":
+        if args.vision == "qr":
+            from communication.qr_runtime import QRRecognitionRuntime
+
+            return QRRecognitionRuntime(config_path=args.qr_config, mode_config=MODE_CONFIG)
         from communication.hardware_runtime import HardwareRecognitionRuntime
 
         return HardwareRecognitionRuntime(mode_config=MODE_CONFIG)
