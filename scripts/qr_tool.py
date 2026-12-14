@@ -14,7 +14,7 @@ import numpy as np
 
 from utils.qr_grasp import (DEFAULT_QR_CONFIG, camera_marker_in_base, load_config,
                             plan_grasp, read_robot_pose, save_config, set_marker_size,
-                            teach_marker_tcp, validate_observation)
+                            teach_center_tcp, teach_marker_tcp, validate_observation)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform, transform
 from vision.qr_pose import QRPoseDetector
 
@@ -223,6 +223,7 @@ def handeye(args):
     for can in config["cans"].values():
         can["calibrated"] = False
         can["T_marker_tcp"] = None
+        can["T_center_tcp"] = None
     save_config(args.output_config, config)
     print("T_flange_camera:", candidate.tolist())
     print("Max sample discrepancy:", max_distance, "m", max_angle, "deg")
@@ -295,7 +296,8 @@ def main():
             target = read_json(args.target_pose)
             if target.get("unit") != "m_rad":
                 raise ValueError("Target TCP pose must use meters/radians")
-            can["T_marker_tcp"] = teach_marker_tcp(config, args.payload, read_json(args.observation), target["tcp_pose"]).tolist()
+            can["T_center_tcp"] = teach_center_tcp(config, args.payload, read_json(args.observation), target["tcp_pose"]).tolist()
+            can["T_marker_tcp"] = None
             can["calibrated"] = True
         config["motion"]["enabled"] = False
         config["calibration_version"] = "qr_" + datetime.now().strftime("%Y%m%d_%H%M%S")

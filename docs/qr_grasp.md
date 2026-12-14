@@ -74,8 +74,10 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json set-size --payload
 |---|---|---|
 | `T_flange_tcp` | 活动工具 TCP 在法兰系下的位姿 | 夹爪 TCP 标定 |
 | `T_flange_camera` | D435 彩色光学坐标系在法兰系下的位姿 | 末端手眼标定 |
-| 每罐型 `T_marker_tcp` | 正确抓取时 TCP 在二维码系下的位姿 | 分罐型示教或完整结构测量 |
-| 每罐型 `approach_offset_tcp_m` | 从目标 TCP 沿其自身坐标轴偏移到接近点 | 现场确定接近方向和距离，至少 5 mm |
+| 每罐型 `T_center_tcp` | 抓取中心坐标系到 TCP 的位姿，抓取中心固定在二维码 X 轴负方向 50 mm | 分罐型示教 |
+| 每罐型 `grasp_center_offset_marker_m` | 二维码坐标系到抓取中心的偏移，默认 `[-0.05, 0, 0]` 米 | 按实际罐体结构复核 |
+| 每罐型 `approach_offset_marker_m` | 从抓取 TCP 沿二维码 Z 轴的外侧预抓取偏移 | 现场确定距离，必须为 `[0, 0, 负值]` |
+| 每罐型 `approach_offset_tcp_m` | 旧配置兼容字段，沿 TCP 轴偏移 | 使用新配置时优先填写二维码坐标系偏移 |
 | 每罐型 `lift_offset_base_m` | 夹紧后沿基座系移动的向量 | 现场确定提升方向和距离 |
 | `workspace_min_m/max_m` | TCP 允许位置的基座坐标边界 | 现场测量 |
 
@@ -84,7 +86,8 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json set-size --payload
 ```text
 T_base_marker = T_base_tcp_current × inverse(T_flange_tcp)
                 × T_flange_camera × T_camera_marker
-T_base_tcp_target = T_base_marker × T_marker_tcp[CAN_A 或 CAN_B]
+T_base_center = T_base_marker × translate([-0.05, 0, 0])
+T_base_tcp_target = T_base_center × T_center_tcp[CAN_A 或 CAN_B]
 ```
 
 RealMan 的活动工作坐标系应设为基座系，活动工具应与 `T_flange_tcp` 一致；相机外参必须对应彩色光学系。更换 TCP、相机安装位置、工作系或标签位置后应重新标定。`robot_pose_frame` 默认 `tcp`；设为 `flange` 时，工具会用 `T_flange_tcp` 转换 SDK 的 TCP 读数，不能用单位矩阵代替未知工具参数。
@@ -119,13 +122,13 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json handeye --observat
 python scripts/qr_tool.py read-pose --output dataset/qr_observations/target_a.json
 ```
 
-4. 将同一个静止罐子的观察位姿与目标抓取 TCP 对应起来：
+4. 将同一个静止罐子的观察位姿与目标抓取 TCP 对应起来。示教器中的 TCP 应位于二维码 X 轴负方向 50 mm 的抓取中心，并让夹爪沿二维码 Z 轴正方向进入罐体。程序把示教结果保存为 `T_center_tcp`，不会再次叠加 50 mm：
 
 ```text
 python scripts/qr_tool.py --config config/qr_grasp.local.json teach --payload CAN_A --observation <步骤1保存的observation.json> --target-pose dataset/qr_observations/target_a.json --output-config config/qr_grasp.local.json
 ```
 
-5. B 罐使用 `CAN_B` 和 `target_b.json`，保存其独立的 `T_marker_tcp`。相同孔距不代表两个罐型可以共用二维码偏移。
+5. B 罐使用 `CAN_B` 和 `target_b.json`，保存其独立的 `T_center_tcp`。相同孔距不代表两个罐型可以共用罐体到二维码的姿态关系。
 6. 填写两种罐子的接近向量、提升向量和实际工作空间；先保持运动关闭，用记录的数据查看预测位姿：
 
 ```text
@@ -156,7 +159,9 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_B
 
 二维码后端复用既有 `recognize`、`grasp` MQTT 主题，`target_id` 是码内容。示例请求里原模型的 `grasp` 参数不覆盖二维码配置；速度、偏移和工作空间由本地 QR 配置决定。服务默认仍为 `--runtime mock`，只有显式选择 `hardware` 才会连接设备。
 
-执行顺序：稳定识别同一二维码 → 计算 TCP → 张爪 → 接近 → 停稳并再次识别 → 限制二次修正幅度 → 修正接近点 → 到达抓取 TCP → 闭爪 → 提升。侧孔销的插入由实际夹爪闭合机构完成，需确保示教和夹爪行程与此一致；若需要独立插销动作，需另接执行器流程。
+执行顺序：稳定识别同一二维码 → 计算 X 轴负 50 mm 的抓取中心 → 张爪 → 沿二维码 Z 轴外侧接近 → 停稳并再次识别 → 限制二次修正幅度 → 修正接近点 → 沿二维码 Z 轴正方向直线到达抓取 TCP → 闭爪 → 提升。侧孔销的插入由实际夹爪闭合机构完成，需确保示教和夹爪行程与此一致；若需要独立插销动作，需另接执行器流程。
+
+配置中的夹爪长度是开合状态下的实际工具长度，默认开合长度分别为 0.30 m 和 0.25 m，并在抓取计划中输出。TCP 标定已经包含工具安装关系，长度参数用于配置校验和现场检查，预抓取距离请在 `approach_offset_marker_m` 中按实测填写。示例默认要求 RealMan SDK 提供逆解结果，程序会在每个直线分段运动前检查二关节角度，超过 94°（95°上限预留 1°裕量）就拒绝运动。SDK 没有可用逆解接口时，任务返回 `joint_2_prediction_unavailable`，避免用未知关节路径发送抓取动作。
 
 支持 stop、emergency_stop、task cancel 和超时停止。中止后不续接旧轨迹，需 reset 后提交新的任务；停止失败则进入 fault，需重新检查和 initialize。MQTT 自动任务在后台执行，控制消息可在阻塞运动时被处理。同一服务进程缓存最近 100 个任务结果，重复 task_id 不重做抓取；重启会清除缓存，前端应使用新的唯一 task_id，不重放旧运动请求。
 

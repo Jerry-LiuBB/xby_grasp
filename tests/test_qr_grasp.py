@@ -17,7 +17,7 @@ import numpy as np
 
 from communication.qr_runtime import QRRecognitionRuntime
 from utils.qr_grasp import (camera_marker_in_base, load_config, plan_grasp,
-                            set_marker_size, teach_marker_tcp, validate_motion_config)
+                            set_marker_size, teach_center_tcp, teach_marker_tcp, validate_motion_config)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform, transform, transform_to_pose
 from vision.qr_pose import QRPoseDetector
 
@@ -34,7 +34,28 @@ def calibrated_config():
     return config
 
 
+def explicit_center_config():
+    config = calibrated_config()
+    for can in config["cans"].values():
+        can["T_center_tcp"] = can.pop("T_marker_tcp")
+        can["grasp_center_offset_marker_m"] = [-0.05, 0, 0]
+        can["approach_offset_marker_m"] = [0, 0, -0.08]
+    return config
+
+
 class QRGeometryTests(unittest.TestCase):
+    def test_explicit_center_and_qr_z_approach_geometry(self):
+        config = explicit_center_config()
+        detected = {"payload": "CAN_A", "pose_valid": True,
+                    "T_camera_marker": pose_to_transform([.05, 0, .2, 0, 0, 0]).tolist()}
+        plan = plan_grasp(config, detected, [0, 0, .3, 0, 0, 0])
+        self.assertAlmostEqual(plan["grasp_pose"][0], 0.0)
+        self.assertAlmostEqual(plan["grasp_pose"][2], 0.4)
+        self.assertAlmostEqual(plan["pre_grasp_pose"][0], 0.0)
+        self.assertAlmostEqual(plan["pre_grasp_pose"][2], 0.32)
+        self.assertEqual(plan["approach_direction"], "negative_qr_z_to_target")
+        self.assertAlmostEqual(plan["gripper"]["open_length_m"], .30)
+        self.assertAlmostEqual(plan["gripper"]["closed_length_m"], .25)
     def test_size_change_invalidates_dependent_calibration(self):
         config = calibrated_config()
         set_marker_size(config, "CAN_A", 22.1)
@@ -105,6 +126,10 @@ class QRGeometryTests(unittest.TestCase):
                      "detection":{"payload":"CAN_A","pose_valid":True,"T_camera_marker":observed.tolist()}}
         taught=teach_marker_tcp(config,"CAN_A",observation,target)
         np.testing.assert_allclose(expected @ taught,pose_to_transform(target),atol=1e-10)
+        centered = teach_center_tcp(config, "CAN_A", observation, target)
+        center_offset = np.eye(4)
+        center_offset[:3, 3] = [-.05, 0, 0]
+        np.testing.assert_allclose(expected @ center_offset @ centered, pose_to_transform(target), atol=1e-10)
         config=calibrated_config()
         for payload in ("CAN_A","CAN_B"):
             detected={"payload":payload,"pose_valid":True,"T_camera_marker":pose_to_transform([.05,0,.2,0,0,0]).tolist()}
@@ -153,6 +178,8 @@ class FakeRobot:
         self.release=threading.Event()
 
     def get_current_pose(self): return list(self.pose)
+    def get_current_joint(self): return [0, 0, 0, 0, 0, 0]
+    def predict_joint_angles(self, pose): return [0, 0, 0, 0, 0, 0]
     def movel(self,pose,**kwargs):
         self.moves.append(list(pose))
         if self.block_move:
@@ -208,6 +235,24 @@ class QRRuntimeTests(unittest.TestCase):
         self.assertFalse(runtime.control("reset", {})["accepted"])
         runtime.operation_mode = "manual"
         self.assertFalse(runtime.manual_joint_move([0]*6)["accepted"])
+        self.assertEqual(robot.moves, [])
+
+    def test_joint_two_limit_rejects_before_motion(self):
+        runtime, robot, gripper = fake_runtime()
+        runtime.qr_config["motion"]["joint_2_max_deg"] = 95
+        robot.get_current_joint = lambda: [0, 95, 0, 0, 0, 0]
+        result = runtime.grasp({"task_id": "joint-limit"})
+        self.assertFalse(result["success"])
+        self.assertIn("joint_2_limit_exceeded", result["failure_reason"])
+        self.assertEqual(robot.moves, [])
+
+    def test_required_joint_prediction_rejects_unknown_cartesian_target(self):
+        runtime, robot, gripper = fake_runtime()
+        runtime.qr_config["motion"]["require_joint_2_prediction"] = True
+        robot.predict_joint_angles = None
+        result = runtime.grasp({"task_id": "joint-prediction"})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["failure_reason"], "joint_2_prediction_unavailable")
         self.assertEqual(robot.moves, [])
 
     def test_complete_sequence_uses_reobservation(self):

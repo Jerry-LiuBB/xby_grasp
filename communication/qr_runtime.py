@@ -182,15 +182,51 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
         before = self._robot.get_current_pose()
         distance, angle = pose_difference(pose_to_transform(before), pose_to_transform(pose))
         motion = self.qr_config["motion"]
-        if distance > motion["max_tcp_step_m"] or angle > motion["max_tcp_rotation_deg"]:
-            raise ValueError("qr_motion_step_too_large")
-        if not self._robot.movel(pose, v=speed, r=0, block=1):
-            raise ValueError("robot_motion_failed")
-        self._guard(started, deadline_ms)
-        actual = self._robot.get_current_pose()
-        distance, angle = pose_difference(pose_to_transform(actual), pose_to_transform(pose))
-        if distance > 0.003 or angle > 3:
-            raise ValueError("robot_target_not_reached")
+        if angle > motion["max_tcp_rotation_deg"]:
+            raise ValueError("qr_motion_rotation_too_large")
+        segments = max(1, int(math.ceil(distance / motion["max_tcp_step_m"])))
+        start = list(before)
+        for index in range(1, segments + 1):
+            self._guard(started, deadline_ms)
+            self._check_joint_limit()
+            fraction = index / segments
+            segment = list(pose)
+            segment[:3] = [start[axis] + (pose[axis] - start[axis]) * fraction for axis in range(3)]
+            predicted = getattr(self._robot, "predict_joint_angles", None)
+            if predicted is None and motion.get("require_joint_2_prediction", False):
+                raise ValueError("joint_2_prediction_unavailable")
+            if predicted is not None:
+                try:
+                    joints = predicted(segment)
+                except (NotImplementedError, AttributeError):
+                    joints = None
+                if joints is None and motion.get("require_joint_2_prediction", False):
+                    raise ValueError("joint_2_prediction_unavailable")
+                self._check_joint_limit(joints)
+            if not self._robot.movel(segment, v=speed, r=0, block=1):
+                raise ValueError("robot_motion_failed")
+            self._guard(started, deadline_ms)
+            actual = self._robot.get_current_pose()
+            distance, angle = pose_difference(pose_to_transform(actual), pose_to_transform(segment))
+            if distance > 0.003 or angle > 3:
+                raise ValueError("robot_target_not_reached")
+            self._check_joint_limit()
+            start = list(actual)
+
+    def _check_joint_limit(self, joints=None):
+        limit = float(self.qr_config["motion"].get("joint_2_max_deg", 95.0))
+        margin = float(self.qr_config["motion"].get("joint_limit_margin_deg", 1.0))
+        index = int(self.qr_config["motion"].get("joint_2_index", 1))
+        if joints is None:
+            getter = getattr(self._robot, "get_current_joint", None)
+            if getter is None:
+                return
+            joints = getter()
+        if joints is None or len(joints) <= index:
+            return
+        value = float(joints[index])
+        if abs(value) > limit - margin:
+            raise ValueError(f"joint_2_limit_exceeded: {value:.2f} deg, limit ±{limit:.2f} deg")
 
     def _execute(self, request, execute_grasp):
         started = time.monotonic()
@@ -223,6 +259,7 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
             if execute_grasp:
                 plan = plan_grasp(self.qr_config, detection, detection["robot_pose"])
                 self._guard(started, deadline_ms)
+                self._check_joint_limit()
                 if not self._gripper.open():
                     raise ValueError("gripper_open_failed")
                 motion = self.qr_config["motion"]

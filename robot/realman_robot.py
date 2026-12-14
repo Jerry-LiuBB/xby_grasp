@@ -127,6 +127,37 @@ class RealManRobot:
         print(f"rm_get_joint_degree failed, SDK return code: {code}")
         return None
 
+    def predict_joint_angles(self, pose):
+        """Use a vendor IK helper when the installed SDK exposes one.
+
+        SDK releases expose different names and optional arguments. Returning
+        ``None`` keeps Cartesian motion compatible with releases without an IK
+        helper while the runtime still checks joint readback before and after
+        every segment.
+        """
+        self._ensure_connected()
+        current = self.get_current_joint()
+        for name in ("rm_algo_inverse_kinematics", "rm_algo_ik", "rm_get_inverse_kinematics"):
+            method = getattr(self.arm, name, None)
+            if method is None:
+                continue
+            attempts = ((pose, current), (pose, current, 0), (pose,),
+                        (self.handle, pose, current), (self.handle, pose, current, 0),
+                        (self.handle, pose))
+            for arguments in attempts:
+                try:
+                    result = method(*arguments)
+                except (TypeError, AttributeError):
+                    continue
+                if isinstance(result, tuple) and len(result) >= 2:
+                    code, value = result[0], result[1]
+                    if int(code) != 0:
+                        continue
+                    return value
+                if isinstance(result, (list, tuple)) and len(result) in (6, 7):
+                    return result
+        return None
+
     def set_speed(self, speed):
         if not (1 <= int(speed) <= 100):
             print("Robot speed must be in range 1-100")

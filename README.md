@@ -4,7 +4,7 @@
 
 二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。真实标定数据尚未配置，默认禁止自动抓取。
 
-完整步骤、尺寸测量、分罐型示教和 MQTT 接入见 [二维码抓取使用说明](docs/qr_grasp.md)。该路径使用 `pip install -r requirements-qr.txt`，不依赖 Detectron2 或模型训练。原模型识别和训练仍可通过 `--vision model` 使用。
+完整步骤、尺寸测量、分罐型示教和 MQTT 接入见 [二维码抓取使用说明](docs/qr_grasp.md)。当前抓取规划把抓取中心固定在二维码 X 轴负方向 50 mm，夹爪沿二维码 Z 轴逼近，并在运动前后限制第二关节绝对角度不超过 95°。该路径使用 `pip install -r requirements-qr.txt`，不依赖 Detectron2 或模型训练。原模型识别和训练仍可通过 `--vision model` 使用。
 
 ## 项目概述
 

@@ -77,19 +77,33 @@ def teach_marker_tcp(config, payload, observation, target_tcp_pose):
     return inverse(base_marker) @ pose_to_transform(target_tcp_pose)
 
 
+def teach_center_tcp(config, payload, observation, target_tcp_pose):
+    """Teach TCP relative to the configured grasp center on the QR marker."""
+    validate_observation(config, payload, observation)
+    detection = observation["detection"]
+    base_marker = camera_marker_in_base(config, observation["robot_pose"], detection["T_camera_marker"])
+    center_marker = base_marker @ _translation(config["cans"][payload].get(
+        "grasp_center_offset_marker_m", [-0.05, 0.0, 0.0]))
+    return inverse(center_marker) @ pose_to_transform(target_tcp_pose)
+
+
 def set_marker_size(config, payload, symbol_size_mm):
     """A changed metric scale invalidates all dependent hand-eye calibration."""
     if not np.isfinite(symbol_size_mm) or not 0 < symbol_size_mm <= 30:
         raise ValueError("Measured symbol size must be positive and fit the 30 mm label area")
     can = config["cans"][payload]
     changed = not np.isclose(can["marker_size_m"], symbol_size_mm / 1000, rtol=0, atol=1e-8)
-    if changed and config.get("T_flange_camera") is not None:
-        config["T_flange_camera"] = None
+    if changed:
+        if config.get("T_flange_camera") is not None:
+            config["T_flange_camera"] = None
         for profile in config["cans"].values():
             profile["calibrated"] = False
             profile["T_marker_tcp"] = None
+            profile["T_center_tcp"] = None
     can["marker_size_m"] = symbol_size_mm / 1000
-    can["size_verified"], can["calibrated"], can["T_marker_tcp"] = True, False, None
+    can["size_verified"], can["calibrated"] = True, False
+    can["T_marker_tcp"] = None
+    can["T_center_tcp"] = None
     config["motion"]["enabled"] = False
 
 
@@ -102,6 +116,37 @@ def workspace_bounds(config):
     return lower, upper
 
 
+def _translation(value):
+    matrix = np.eye(4)
+    matrix[:3, 3] = vector(value, "translation")
+    return matrix
+
+
+def _gripper_config(config):
+    gripper = config.get("gripper", {})
+    open_length = float(gripper.get("open_length_m", 0.30))
+    closed_length = float(gripper.get("closed_length_m", 0.25))
+    clearance = float(gripper.get("approach_clearance_m", 0.02))
+    if not all(np.isfinite(value) and value > 0 for value in (open_length, closed_length, clearance)):
+        raise ValueError("Gripper lengths and approach clearance must be positive")
+    if closed_length > open_length:
+        raise ValueError("Gripper closed length cannot exceed open length")
+    return {"open_length_m": open_length, "closed_length_m": closed_length,
+            "approach_clearance_m": clearance}
+
+
+def _joint_limit_config(config):
+    motion = config["motion"]
+    maximum = float(motion.get("joint_2_max_deg", 95.0))
+    margin = float(motion.get("joint_limit_margin_deg", 1.0))
+    if not np.isfinite(maximum) or not 0 < maximum <= 180:
+        raise ValueError("joint_2_max_deg must be between 0 and 180 degrees")
+    if not np.isfinite(margin) or not 0 <= margin < maximum:
+        raise ValueError("joint_limit_margin_deg is invalid")
+    return {"joint_index": int(motion.get("joint_2_index", 1)),
+            "max_deg": maximum, "margin_deg": margin}
+
+
 def validate_motion_config(config):
     motion = config["motion"]
     if motion.get("enabled") is not True:
@@ -111,6 +156,8 @@ def validate_motion_config(config):
     transform(config.get("T_flange_camera"), "T_flange_camera")
     transform(config.get("T_flange_tcp"), "T_flange_tcp")
     workspace_bounds(config)
+    _gripper_config(config)
+    _joint_limit_config(config)
     for key in ("move_speed_percent", "grasp_speed_percent"):
         value = motion[key]
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 20:
@@ -133,9 +180,27 @@ def plan_grasp(config, detection, robot_pose):
     if can.get("calibrated") is not True or can.get("size_verified") is not True:
         raise ValueError("qr_can_not_calibrated")
     base_marker = camera_marker_in_base(config, robot_pose, detection["T_camera_marker"])
-    target = base_marker @ transform(can.get("T_marker_tcp"), "T_marker_tcp")
+    center_offset = can.get("grasp_center_offset_marker_m", [-0.05, 0.0, 0.0])
+    center_marker = base_marker @ _translation(center_offset)
+    center_tcp = can.get("T_center_tcp")
+    if center_tcp is not None:
+        target = center_marker @ transform(center_tcp, "T_center_tcp")
+    else:
+        # Preserve configurations created before the explicit center offset.
+        target = base_marker @ transform(can.get("T_marker_tcp"), "T_marker_tcp")
     approach = target.copy()
-    approach[:3, 3] += target[:3, :3] @ vector(can.get("approach_offset_tcp_m"), "approach_offset_tcp_m")
+    approach_offset_marker = can.get("approach_offset_marker_m")
+    if approach_offset_marker is None:
+        if can.get("approach_offset_tcp_m") is not None:
+            approach_offset_marker = [0.0, 0.0, -0.05]
+        else:
+            gripper = _gripper_config(config)
+            approach_offset_marker = [0.0, 0.0,
+                                      -(gripper["open_length_m"] + gripper["approach_clearance_m"])]
+    approach[:3, 3] += base_marker[:3, :3] @ vector(approach_offset_marker, "approach_offset_marker_m")
+    if can.get("approach_offset_marker_m") is None and can.get("approach_offset_tcp_m") is not None:
+        approach = target.copy()
+        approach[:3, 3] += target[:3, :3] @ vector(can["approach_offset_tcp_m"], "approach_offset_tcp_m")
     if np.linalg.norm(approach[:3, 3] - target[:3, 3]) < 0.005:
         raise ValueError("Pre-grasp offset must be at least 5 mm")
     lift = target.copy()
@@ -145,8 +210,16 @@ def plan_grasp(config, detection, robot_pose):
     for pose in (approach, target, lift):
         if np.any(pose[:3, 3] < lower) or np.any(pose[:3, 3] > upper):
             raise ValueError("qr_pose_outside_workspace")
+    gripper = _gripper_config(config)
+    joint_limits = _joint_limit_config(config)
+    approach_vector_marker = inverse(base_marker)[:3, :3] @ (approach[:3, 3] - target[:3, 3])
+    if abs(approach_vector_marker[0]) > 1e-5 or abs(approach_vector_marker[1]) > 1e-5 or approach_vector_marker[2] >= 0:
+        raise ValueError("Pre-grasp path must approach along the negative QR Z axis")
     return {"payload": payload, "can_type": can["can_type"], "pose_source": "qr_rigid_calibration",
             "coordinate_frame": "robot_base", "pose_frame": "tool_tcp",
             "calibration_version": config["calibration_version"], "T_base_marker": base_marker.tolist(),
+            "grasp_center_offset_marker_m": vector(center_offset, "grasp_center_offset_marker_m").tolist(),
+            "gripper": gripper, "joint_2_limit_deg": joint_limits["max_deg"],
+            "approach_direction": "negative_qr_z_to_target",
             "grasp_pose": transform_to_pose(target), "pre_grasp_pose": transform_to_pose(approach),
             "lift_pose": transform_to_pose(lift)}
