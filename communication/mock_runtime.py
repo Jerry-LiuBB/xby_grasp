@@ -4,9 +4,11 @@ from typing import Any, Dict, Optional
 
 from .manual_motion import (
     merge_mode_config,
+    validate_jog_command,
     validate_manual_joint_command,
     validate_manual_motion_allowed,
     validate_mode_switch,
+    validate_sample_can_action,
 )
 from .module_config import ModuleConfig
 from .module_config import validate_light_command
@@ -28,6 +30,7 @@ class MockRecognitionRuntime:
         self.current_task_id: Optional[str] = None
         self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
         self.last_manual_motion: Optional[Dict[str, Any]] = None
+        self.sample_can_state = {"online": False, "state": "mock", "busy": False, "last_action": None}
         self.light_state = {
             "online": False,
             "state": "mock",
@@ -102,6 +105,58 @@ class MockRecognitionRuntime:
             "current_joints": list(self.current_joints),
         }
 
+    def manual_jog(self, directions, speed=None, timeout_ms=None):
+        error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
+        if error:
+            return error
+        command, error = validate_jog_command(directions, speed, self.mode_config)
+        if error:
+            return error
+
+        step = min(
+            float(self.mode_config["manual_jog_max_step_deg"]),
+            max(
+                0.0,
+                float(self.mode_config["manual_jog_deg_per_s_per_percent"])
+                * command["speed_percent"]
+                * float(self.mode_config["manual_jog_period_s"]),
+            ),
+        )
+        with self._lock:
+            for index, direction in enumerate(command["directions"]):
+                if direction == "increase":
+                    self.current_joints[index] += step
+                elif direction == "decrease":
+                    self.current_joints[index] -= step
+            self.last_manual_motion = {**command, "block": False}
+            self.system_state = "idle"
+
+        return {
+            "accepted": True,
+            "code": "ok",
+            "mode": self.operation_mode,
+            "directions": command["directions"],
+            "speed_percent": command["speed_percent"],
+            "current_joints": list(self.current_joints),
+        }
+
+    def sample_can(self, action, timeout_ms=None):
+        if self.system_state == "emergency_stop":
+            return {"accepted": False, "code": "emergency_stop", "message": "reset the system first"}
+        command, error = validate_sample_can_action(action)
+        if error:
+            return error
+        if self.sample_can_state["busy"]:
+            return {"accepted": False, "code": "can_busy", "message": "previous sample-can action is still running"}
+        self.sample_can_state.update(busy=False, last_action=command["action"])
+        return {
+            "accepted": True,
+            "code": "ok",
+            "robot_result": "completed",
+            "action": command["action"],
+            "timeout_ms": timeout_ms,
+        }
+
     def wait_manual_motion(self, timeout_s: float = 30.0) -> Dict[str, Any]:
         """Complete an asynchronous mock motion immediately."""
         with self._lock:
@@ -152,6 +207,7 @@ class MockRecognitionRuntime:
             self.current_task_id = None
         elif command == "emergency_stop":
             self.system_state = "emergency_stop"
+            self.sample_can_state["busy"] = False
         else:
             return {
                 "accepted": False,
@@ -203,6 +259,7 @@ class MockRecognitionRuntime:
                     "fault": False,
                 },
                 "gripper": {"online": False, "state": "mock", "fault": False},
+                "sample_can": dict(self.sample_can_state),
             },
             "algorithms": {
                 "recognition": {

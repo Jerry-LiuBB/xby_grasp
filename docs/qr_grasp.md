@@ -1,6 +1,6 @@
 # 正面二维码定位、双罐型侧孔抓取
 
-适用条件：D435 固定在机械臂末端；两种罐子的孔距和夹爪相同；二维码贴在罐子正面的平面区域，孔位在侧面。系统通过普通二维码的四角估计位姿，按码内容选择罐型，使用该罐型独立标定的“二维码 → 目标夹爪 TCP”变换计算抓取位置，在线不检测侧孔。
+适用条件：D435 固定在机械臂末端；两种罐子的孔距和夹爪相同；二维码贴在罐子右侧支架的外平面，抓取时夹爪两端的夹持板/销与罐体左右支架的凹槽嵌合。系统通过普通二维码的四角估计位姿，按码内容选择罐型，使用该罐型独立标定的“二维码 → 目标夹爪 TCP”变换计算抓取位置，在线不检测侧孔。
 
 ## 当前状态
 
@@ -15,7 +15,7 @@
 
 使用 [打印页](../assets/qr/print.html) 打印，选“实际大小 / 100%”，关闭适合页面。每张完整白底方块为 **30×30 mm**，已包含四周各 4 个模块的白边。H 级纠错的码区是 21×21 个模块；完整方块为 29×29 个模块，所以码区理论边长约 **21.724 mm**。PnP 的 `marker_size_m` 指码区外边长，不含白边，不能填 30 mm。打印后用尺或卡尺测量，记录实际值。
 
-同一罐型贴码位置和朝向必须一致，可用定位模板；平整粘贴，避免曲面、反光膜和皱折。相同内容的码不可在一次识别中重复出现。A、B 罐可同时出现，但任务必须指定 `target_id`；未指定时只接受唯一的已配置目标。
+同一罐型贴码位置和朝向必须一致，可用定位模板；平整粘贴，避免曲面、反光膜和皱折。当前实物的二维码贴在右侧黑色支架外侧面，贴码前应擦净支架表面并避开转轴、螺钉和凹槽边缘，保证整张标签平整贴合。相同内容的码不可在一次识别中重复出现。A、B 罐可同时出现，但任务必须指定 `target_id`；未指定时只接受唯一的已配置目标。
 
 30 mm 标签能否达到孔位插入所需精度，要在实际距离、光照和装配误差下测试。预览默认使用 1280×720 彩色图；至少保证码区每条边达到配置的 45 像素，建议更清晰。先在约 25–35 cm、正对相机的范围试识别，再按预览结果调整。接近位姿也必须仍能看清二维码，才能完成第二次定位。
 
@@ -34,17 +34,39 @@ pip install -r requirements-qr.txt
 python main.py
 ```
 
-现有相机环境也可运行，无需安装训练依赖：
+本机相机/SDK 依赖已安装到 `.pydeps_cam`，用启动器运行（可自动加载该目录）：
 
 ```powershell
-& 'D:/lora项目/.venv-camera/Scripts/python.exe' -B main.py
+# 实时预览，移动机械臂把二维码对到画面中间
+& 'C:\Users\lamont\Pictures\python-runtime\python.exe' -B scripts\preview_camera.py --qr-config config\qr_grasp.local.json
+
+# 单次识别
+& 'C:\Users\lamont\Pictures\python-runtime\python.exe' -B scripts\run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A --recognize-only
 ```
+
+如果使用其他 Python 环境，安装 `requirements-qr.txt` 后可直接运行 `scripts/run_grasp_once.py`。
 
 `main.py` 默认只打开二维码相机预览。绿色框表示该帧位姿有效，橙色框附带拒绝原因。S/s 保存彩色图、原始对齐深度和 `observation.json`；保存失败会在终端显示原因，Q/ESC 退出。保存位置为 `dataset/qr_observations/时间戳/`，支持中文路径。
 
 识别成功时，窗口和终端实时显示 `X/Y/Z`（米）、`Range`（相机光心到二维码中心的直线距离）及 `RPY`（角度）。相机光学坐标 X 向右、Y 向下、Z 向前；`distance_m` 保留原来的光轴深度 Z，`range_m` 为直线距离，`T_camera_marker` 为完整位姿。位置按实际二维码尺寸计算，打印尺寸未确认时只能做初步测试。
 
 支持 D435 返回的 `inverse_brown_conrady` 彩色畸变模型，使用 RealSense SDK 将二维码四角转换到无畸变像素后进行 PnP；深度核对仍取原始对齐图中的位置。离线内参 JSON 应保留 `distortion_model`，不能把该模型系数当普通 OpenCV Brown 系数使用。此模型的重投影误差单位为无畸变图上的像素。部分固件不提供 Min/Max Distance 选项，对应提示不影响预览启动。
+
+### 远距离/小二维码
+
+实测在二维码约 60 px、距离约 0.5 m 时可稳定识别，重投影误差约 0.3 px，深度误差约 2 mm。相关设置：
+
+- `camera.color_size` 设为 `[1920, 1080]`，同样视场下二维码像素数约为 720p 的 1.5 倍
+- 安装 `zxing-cpp` 作为 OpenCV 解码失败时的后备解码器；40 px 的 CAN_A 也能解出
+- `detector.min_edge_px` 从 45 降到 28，允许更小二维码进入位姿估计
+- `detector.max_depth_error_m` 放宽到 0.04，适配小二维码的 PnP 深度波动
+
+如果还要更远或更稳，优先按顺序考虑：
+
+1. 把标签打印到 40～50 mm（支架允许时最有效）
+2. 识别时临时靠近到 0.3 m，算完抓取位姿后再退到实际抓取距离
+3. 增加 `stable_frame_count`，用多帧一致性过滤单帧抖动
+4. 改善光照和正对角度，避免反光
 
 ```powershell
 python scripts/qr_tool.py preview --payload CAN_A
@@ -72,7 +94,8 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json set-size --payload
 
 | 配置 | 含义 | 来源 |
 |---|---|---|
-| `T_flange_tcp` | 活动工具 TCP 在法兰系下的位姿 | 夹爪 TCP 标定 |
+| `T_flange_tcp` | 夹爪抓取 TCP 在法兰系下的位姿 | 夹爪 TCP 标定 |
+| `T_sdk_tcp` | 控制器当前活动工具在法兰系下的位姿 | 示教器工具坐标系；`Arm_Tip` 零偏置时为单位阵 |
 | `T_flange_camera` | D435 彩色光学坐标系在法兰系下的位姿 | 末端手眼标定 |
 | 每罐型 `T_center_tcp` | 抓取中心坐标系到 TCP 的位姿，抓取中心固定在二维码 X 轴负方向 50 mm | 分罐型示教 |
 | 每罐型 `grasp_center_offset_marker_m` | 二维码坐标系到抓取中心的偏移，默认 `[-0.05, 0, 0]` 米 | 按实际罐体结构复核 |
@@ -81,7 +104,7 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json set-size --payload
 | 每罐型 `lift_offset_base_m` | 夹紧后沿基座系移动的向量 | 现场确定提升方向和距离 |
 | `workspace_min_m/max_m` | TCP 允许位置的基座坐标边界 | 现场测量 |
 
-公式（SDK 返回活动 TCP 位姿时）：
+公式：
 
 ```text
 T_base_marker = T_base_tcp_current × inverse(T_flange_tcp)
@@ -90,7 +113,9 @@ T_base_center = T_base_marker × translate([-0.05, 0, 0])
 T_base_tcp_target = T_base_center × T_center_tcp[CAN_A 或 CAN_B]
 ```
 
-RealMan 的活动工作坐标系应设为基座系，活动工具应与 `T_flange_tcp` 一致；相机外参必须对应彩色光学系。更换 TCP、相机安装位置、工作系或标签位置后应重新标定。`robot_pose_frame` 默认 `tcp`；设为 `flange` 时，工具会用 `T_flange_tcp` 转换 SDK 的 TCP 读数，不能用单位矩阵代替未知工具参数。
+RealMan 的活动工作坐标系应设为基座系。若控制器活动工具是 `Arm_Tip`（零偏置），`T_sdk_tcp` 必须填单位阵；若已把工具坐标系设成夹爪 TCP，则填 `T_flange_tcp`。`robot_pose_frame` 默认 `tcp`，表示读取夹爪 TCP；设为 `flange` 表示读取法兰。相机外参必须对应彩色光学系。更换 TCP、相机安装位置、工具坐标系、工作系或标签位置后应重新标定。
+
+CAD 装配文件中的模型为 RML63-B-V 机械臂、CYBot-01-JXZ-01 机械爪模块和 D435i 相机。CAD 的零件原点/装配原点不是控制用的 TCP，`T_flange_tcp` 必须定义在两侧夹持板与罐体支架凹槽的嵌合中心，并按第 5 节示教读取；`T_flange_camera` 应以 D435 彩色光学系为准，用第 4 节手眼标定求解。不要直接把 STEP 中某个零件的原点当作 TCP 或相机光心。
 
 ## 4. 提供手眼数据，或用观测求解
 
@@ -114,9 +139,9 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json handeye --observat
 
 以下对 A 罐执行一次，再对 B 罐重复。整个过程保持罐子固定，机械臂可移动。
 
-1. 使用本地配置运行上面的 `preview --robot --payload CAN_A`，在可清晰看到正面码的位置停稳，按 S 保存观测，然后退出预览。
-2. 用示教器低速把夹爪移到正确的侧孔抓取 TCP 位姿，确认两个夹爪销与孔对准。罐子位置和贴码姿态保持不变。
-3. 读取这个目标 TCP 位姿；脚本只读，不发运动指令。
+1. 使用本地配置运行上面的 `preview --robot --payload CAN_A`，在可清晰看到右侧支架码的位置停稳，按 S 保存观测，然后退出预览。
+2. 用示教器低速把夹爪两端的夹持板/销嵌入罐体左右支架的凹槽，确认机械结构完全嵌合、没有顶住或倾斜后，保持该姿态读取目标 TCP 位姿。二维码在支架侧面的安装方式不会改变这套标定流程，但必须保证每次贴码位置和朝向一致。
+3. 读取这个目标 TCP 位姿；脚本只读，不发运动指令。`read-pose` 会按 `T_sdk_tcp` 和 `T_flange_tcp` 把控制器当前活动工具（本机为 `Arm_Tip` 零偏置）换算成夹爪抓取 TCP，保存的是 `T_marker_tcp` 所需的 TCP 位姿，而不是法兰位姿。
 
 ```powershell
 python scripts/qr_tool.py read-pose --output dataset/qr_observations/target_a.json
@@ -130,6 +155,8 @@ python scripts/qr_tool.py --config config/qr_grasp.local.json teach --payload CA
 
 5. B 罐使用 `CAN_B` 和 `target_b.json`，保存其独立的 `T_center_tcp`。相同孔距不代表两个罐型可以共用罐体到二维码的姿态关系。
 6. 填写两种罐子的接近向量、提升向量和实际工作空间；先保持运动关闭，用记录的数据查看预测位姿：
+
+接近方向可以二选一填写：直接给 `approach_offset_tcp_m`（TCP 系），或在罐型里填 `approach_axis_marker`（二维码系单位轴，例如 `[1,0,0]` 表示从二维码向右退出）和 `approach_distance_m`（米，至少 5 mm）。后者更适合当前“码贴在右侧支架、夹爪沿两支架连线进入”的安装方式。`lift_offset_base_m` 仍必须按现场提升方向填写。
 
 ```text
 python scripts/qr_tool.py --config config/qr_grasp.local.json plan --observation <observation.json> --output dataset/qr_observations/plan_a.json
@@ -165,7 +192,33 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_B
 
 支持 stop、emergency_stop、task cancel 和超时停止。中止后不续接旧轨迹，需 reset 后提交新的任务；停止失败则进入 fault，需重新检查和 initialize。MQTT 自动任务在后台执行，控制消息可在阻塞运动时被处理。同一服务进程缓存最近 100 个任务结果，重复 task_id 不重做抓取；重启会清除缓存，前端应使用新的唯一 task_id，不重放旧运动请求。
 
-运动仅检查配置的 TCP 位置边界、单段位移、旋转及到位误差，不做机械臂全连杆碰撞规划。夹爪网关的闭合应答只表示命令应答，结果保留 `grasp_verified=null`，实际抓牢需后续加夹爪反馈或提起后的检测。完成提升后保持夹爪状态，后续放置动作由上层任务安排。
+运动仅检查配置的 TCP 位置边界、单段位移、旋转及到位误差，不做机械臂全连杆碰撞规划。夹爪速度指令的应答只表示 CAN 报文已发送，结果保留 `grasp_verified=null`，实际抓牢需后续加夹爪反馈或提起后的检测。完成提升后保持夹爪状态，后续放置动作由上层任务安排。
+
+### 6.1 手动点动（jog）
+
+仅 `manual` 模式接受。`directions` 长度固定为 6，取值 `increase/hold/decrease`，对应关节 1~6 的拨杆位置：朝上角度增大、朝下角度减小、居中保持；拨杆全部回中（全 `hold`）时立即停止。每个关节角速度 = `manual_jog_deg_per_s_per_percent × speed_percent`，默认 `0.2°/s/%`，即 speed=10 时约 2°/s、speed=30 时约 6°/s；`manual_jog_period_s` 控制步进周期，`manual_jog_max_step_deg` 限制单步角度。
+
+```powershell
+python examples/mqtt_frontend_demo.py --task set_manual
+python examples/mqtt_frontend_demo.py --task manual_jog --directions increase hold hold hold hold hold --speed 10
+python examples/mqtt_frontend_demo.py --task manual_jog --directions hold hold hold hold hold hold
+```
+
+响应发布到 `up/manual/joint/jog/response`，错误码包括 `mode_mismatch`、`emergency_stop`、`robot_fault`、`invalid_direction_count`、`invalid_direction`、`invalid_speed`、`jog_busy`、`robot_not_connected`、`motion_failed`。
+
+### 6.2 采样罐动作（sample_can）
+
+`action` 取值和脉宽由 20261203 协议规定：`none` 0 ms、`motor1_extend` 1000 ms、`motor2_extend` 1500 ms、`unlock` 2000 ms、`motor1_retract` 2500 ms、`motor2_retract` 3000 ms。动作完成后才发布 `up/sample_can/response`。
+
+```powershell
+python examples/mqtt_frontend_demo.py --task sample_can --action motor1_extend
+```
+
+采样罐执行机构的 CAN 帧格式尚未随协议提供，需在 `config/config.py` 的 `SAMPLE_CAN_CONFIG` 中填入 `can_id`、`high_data`、`low_data` 并设 `enabled=true`；未配置时模块返回 `device_not_connected`，不会猜测报文。
+
+### 6.3 夹爪 CAN 速度控制
+
+夹爪按 `docs/电机速度控制指令.xlsx` 使用速度模式：`0x001 02 49 00` 关闭 IAP，`0x001 02 30 02` 进入速度模式，`0x301` 每 20 ms 发送 int32 小端速度（10 RPM = `88 13 00 00`），`0x501` 为反馈。开合方向和行程时间在 `GRIPPER_CONFIG` 中配置；把 `GRIPPER_CAN_CONFIG["enabled"]` 设为 `true` 并选择 `interface/channel` 后，初始化会连接 CAN 并完成握手。协议没有位置/限位反馈，因此开合是定速定时动作，首次调试应降低转速和时长。
 
 ## 7. 验证
 

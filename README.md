@@ -1,6 +1,6 @@
 # 机械臂视觉抓取工程
 
-使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供正面二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，通过各自标定的二维码到夹爪 TCP 变换抓取侧孔。相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
+使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，二维码贴在罐体右侧支架外平面；系统通过标定的“二维码 → 夹爪 TCP”变换，把夹爪两端夹持板/销送入左右支架凹槽完成抓取。相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
 
 二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。真实标定数据尚未配置，默认禁止自动抓取。
 
@@ -25,7 +25,7 @@
 |------|------|------|
 | 机械臂 | RealMan 系列 | 使用 RealMan 官方 Python SDK |
 | 相机 | Intel RealSense D435 | 深度相机 |
-| 夹爪 | 供应商 MQTT-to-CAN 网关 | 开合命令由硬件网关转发到 CAN |
+| 夹爪 | CAN 速度模式电机 + 定制夹持板 | 按 `docs/电机速度控制指令.xlsx` 的 CAN 帧控制 |
 | 控制器 | PC | Windows/Linux，建议配置 GPU |
 
 ## 软件环境
@@ -186,17 +186,31 @@ CAMERA_CONFIG = {
 #### 夹爪配置
 ```python
 GRIPPER_CONFIG = {
-    "open_angle": 0,              # 张开角度（0.01度）
-    "close_angle": 5000,          # 闭合角度（0.01度）
-    "default_speed": 50,          # 默认速度
+    "open_speed_rpm": 30,       # 正转张开
+    "close_speed_rpm": -30,     # 反转闭合
+    "open_duration_s": 1.5,     # 张开行程时间
+    "close_duration_s": 1.5,    # 闭合行程时间
+}
+
+GRIPPER_CAN_CONFIG = {
+    "enabled": False,           # 实机使用前改为 True
+    "interface": "pcan",        # python-can 接口：pcan/socketcan/vector...
+    "channel": "PCAN_USBBUS1",  # 对应接口通道
+    "bitrate": 1000000,         # 仲裁域 1 Mbps
+    "fd": True,                 # 数据域 5 Mbps，需 CAN FD
+    "data_bitrate": 5000000,
+    "command_id": 0x001,
+    "ack_id": 0x101,
+    "speed_id": 0x301,
+    "feedback_id": 0x501,
+    "raw_per_rpm": 500.0,       # 10 RPM 编码为 0x1388
+    "command_period_s": 0.02,
+    "handshake_timeout_s": 1.0,
+    "stop_hold_s": 0.1,         # 停止前保持 0 RPM 的时间
 }
 ```
 
-夹爪和光源底层由供应商 MQTT-to-CAN 网关控制。项目不再默认通过
-RealMan 控制器 TCP 端口直接控制夹爪。运行硬件模式时，需要注入实现
-`connect()`、`open()`、`close()` 和 `disconnect()` 的夹爪网关适配器；
-光源适配器实现 `set_light(on: bool)`。网关的具体 topic、报文和响应格式
-由硬件供应商提供后配置。
+夹爪通过 CAN 速度模式控制：初始化依次发送 `0x001 02 49 00` 和 `0x001 02 30 02`，收到对应 `0x101` 应答后，以 20 ms 周期向 `0x301` 写入 int32 小端速度（10 RPM = `88 13 00 00`）。协议没有位置/限位反馈，开合按配置的转速和时长执行，结束后写 0 RPM。首次调试请降低转速和时长。采样罐 `sample_can` 接口的 CAN 帧尚未提供，需在 `SAMPLE_CAN_CONFIG` 中补充 `can_id/high_data/low_data`。
 
 #### 手眼标定配置
 ```python
@@ -294,6 +308,15 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 python examples/mqtt_frontend_demo.py --task set_manual
 python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
 
+# 20261203 新增：六关节连续点动，全 hold 即停止
+# directions 依次对应关节 1~6：increase=拨杆朝上（角度增大），decrease=朝下，hold=居中
+# 角速度 = manual_jog_deg_per_s_per_percent × speed（默认 0.2°/s/%）
+python examples/mqtt_frontend_demo.py --task manual_jog --directions increase hold hold hold hold hold --speed 10
+python examples/mqtt_frontend_demo.py --task manual_jog --directions hold hold hold hold hold hold
+
+# 20261203 新增：采样罐动作（需先配置 SAMPLE_CAN_CONFIG 的 CAN 帧）
+python examples/mqtt_frontend_demo.py --task sample_can --action motor1_extend
+
 # 切回自动模式后才能下发识别和抓取任务
 python examples/mqtt_frontend_demo.py --task set_auto
 python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
@@ -308,7 +331,17 @@ python scripts/run_mqtt_service.py --runtime hardware --vision qr --qr-config co
 
 原有 `hole_recognize`、`hole_grasp` 示例与模型流程需用 `--runtime hardware --vision model`。二维码运动参数来自本地 QR 配置，标定完成且显式启用运动后才允许抓取。
 
-接口定义见 `../docs/MQTT接口通信协议_V0.3.md`。
+接口定义见 [MQTT接口通信协议（20261203新增）](docs/MQTT接口通信协议（20261203新增）.pdf)。
+
+标定完成后，可先不启动 MQTT，直接用一次性脚本验证完整视觉抓取：
+
+```bash
+本机相机/SDK 依赖在 `.pydeps_cam`，用启动器运行：
+
+```powershell
+& 'C:\Users\lamont\Pictures\python-runtime\python.exe' -B scripts\run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A --recognize-only
+& 'C:\Users\lamont\Pictures\python-runtime\python.exe' -B scripts\run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A
+```
 
 ### 3. 原模型模式操作流程（--vision model）
 
@@ -317,7 +350,7 @@ python scripts/run_mqtt_service.py --runtime hardware --vision qr --qr-config co
 1. **初始化相机** - 启动 RealSense 相机并配置参数
 2. **初始化检测器** - 加载自定义训练模型或预训练模型
 3. **连接机器人** - 通过 RealMan 官方 Python SDK 建立机械臂连接
-4. **连接夹爪网关** - 建立供应商 MQTT-to-CAN 网关通信
+4. **连接夹爪 CAN** - 建立 CAN 适配器连接并完成速度模式握手
 5. **物体检测** - 实时检测目标物体
 6. **位姿估计** - 根据检测结果计算物体位姿
 7. **坐标转换** - 将像素坐标转换为机器人坐标
@@ -553,11 +586,11 @@ lora_grasp/
 - 阻塞式运动结果返回和当前位姿查询
 
 #### gripper/gripper.py
-实现末端夹爪高层控制接口，并将命令交给注入的 MQTT-to-CAN 网关：
-- `hand_follow_angle` 角度跟随控制
-- 夹爪张开/闭合操作
-- 不再直接连接 RealMan 控制器 TCP 端口
-- 末端设备状态查询
+实现末端夹爪高层控制接口，底层为 CAN 速度模式电机：
+- `open()` / `close()` 按配置的转速和行程时间开合
+- `stop()` 写 0 RPM
+- `get_feedback()` 返回最近一次 0x501 原始反馈
+- 具体 CAN 握手、`0x301` 周期速度报文和反馈解析在 `communication/gripper_can.py`
 
 #### vision/object_detection.py
 基于 Detectron2 的物体检测模块：
@@ -628,15 +661,19 @@ robot.movej([0, -30, 60, 0, 45, 0], v=30, r=0)
 
 ### 夹爪控制接口
 
-#### hand_follow_angle（角度跟随控制）
-```json
-{"command":"hand_follow_angle","hand_angle":[1000,1000,2000,3000,4000,5000]}
+夹爪由 CAN 速度模式电机驱动，高层接口保持 `open()` / `close()`：
+
+```python
+from gripper.gripper import create_gripper
+
+gripper = create_gripper()
+gripper.connect()
+gripper.open()       # GRIPPER_CONFIG["open_speed_rpm"] 转动 open_duration_s
+gripper.close()      # GRIPPER_CONFIG["close_speed_rpm"] 转动 close_duration_s
+gripper.stop()       # 立即写 0 RPM
 ```
 
-参数说明：
-- `hand_angle`: 各自由度角度数组，单位：0.01度
-- 二指夹爪：1个自由度
-- 灵巧手：6个自由度
+CAN 帧、握手和反馈解析见 `communication/gripper_can.py`。`set_angle`/角度跟随接口已移除，因为当前硬件只提供速度模式。
 
 ## 坐标系统
 

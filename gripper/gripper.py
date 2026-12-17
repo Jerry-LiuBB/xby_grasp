@@ -1,85 +1,78 @@
-"""Adapter for the supplier MQTT-to-CAN gripper gateway.
+"""Gripper adapter on top of the CAN speed-mode motor driver.
 
-The confirmed hardware interface is CAN via a supplier gateway.  The previous
-implementation opened a raw TCP connection to the RealMan controller, which
-does not match that interface.  A gateway transport is injected once its
-concrete MQTT topic and payload contract is available.
+The mechanism is a single motor: positive RPM opens the fingers, negative RPM
+closes them.  Motion is time based because the supplied CAN protocol does not
+document position or limit feedback.
 """
 
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Dict, Optional
 
-from config.config import GRIPPER_CONFIG
-
-
-class GripperTransport(Protocol):
-    def connect(self) -> bool: ...
-
-    def disconnect(self) -> None: ...
-
-    def request(self, command: Dict[str, Any]) -> Optional[Dict[str, Any]]: ...
+from config.config import GRIPPER_CAN_CONFIG, GRIPPER_CONFIG
 
 
 class Gripper:
-    def __init__(self, transport: Optional[GripperTransport] = None):
-        self.transport = transport
-        self.open_angle = GRIPPER_CONFIG["open_angle"]
-        self.close_angle = GRIPPER_CONFIG["close_angle"]
+    def __init__(self, motor: Optional[Any] = None):
+        self.motor = motor
+        self.config = dict(GRIPPER_CONFIG)
         self._connected = False
 
-    def connect(self):
-        if self.transport is None:
+    @property
+    def available(self) -> bool:
+        return self.motor is not None
+
+    def connect(self) -> bool:
+        if self.motor is None:
+            self._connected = False
             return False
         try:
-            self._connected = bool(self.transport.connect())
+            self._connected = bool(self.motor.connect())
         except Exception:
             self._connected = False
         return self._connected
 
-    def disconnect(self):
-        if self.transport is not None:
-            self.transport.disconnect()
+    def disconnect(self) -> None:
+        if self.motor is not None:
+            try:
+                self.motor.disconnect()
+            except Exception:
+                pass
         self._connected = False
 
-    def _send_command(self, command: Dict[str, Any]):
-        if not self._connected or self.transport is None:
-            raise RuntimeError("CAN gripper gateway is not connected")
-        return self.transport.request(command)
+    def run_speed_rpm(self, rpm: float, duration_s: float) -> bool:
+        if not self._connected or self.motor is None:
+            raise RuntimeError("gripper is not connected")
+        return bool(self.motor.run_speed_rpm(rpm, duration_s))
 
-    def hand_follow_angle(self, angle):
-        if isinstance(angle, int):
-            hand_angle = [angle]
-        elif isinstance(angle, list):
-            hand_angle = angle
-        else:
-            raise ValueError("angle must be int or list")
+    def open(self) -> bool:
+        return self.run_speed_rpm(
+            self.config["open_speed_rpm"],
+            self.config["open_duration_s"],
+        )
 
-        command = {
-            "command": "hand_follow_angle",
-            "hand_angle": hand_angle,
-        }
+    def close(self) -> bool:
+        return self.run_speed_rpm(
+            self.config["close_speed_rpm"],
+            self.config["close_duration_s"],
+        )
 
-        response = self._send_command(command)
-        return bool(response and response.get("set_state", response.get("accepted", False)))
-
-    def open(self):
-        return self.hand_follow_angle(self.open_angle)
-
-    def close(self):
-        return self.hand_follow_angle(self.close_angle)
-
-    def set_angle(self, angle):
-        return self.hand_follow_angle(angle)
-
-    def get_state(self):
-        return self._send_command({"command": "get_state"})
-
-    def get_base_info(self):
-        return self._send_command({"command": "get_base_info"})
-
-    def set_rm_plus_mode(self, mode=115200):
-        # Retained for source compatibility; CAN gateways do not use the
-        # RealMan RM+ baud-rate command.
+    def stop(self) -> bool:
+        if self.motor is None:
+            return False
+        self.motor.stop()
         return True
+
+    def get_feedback(self) -> Optional[Dict[str, Any]]:
+        if self.motor is None or not hasattr(self.motor, "get_feedback"):
+            return None
+        return self.motor.get_feedback()
 
     def __del__(self):
         self.disconnect()
+
+
+def create_gripper() -> Gripper:
+    if not GRIPPER_CAN_CONFIG.get("enabled"):
+        return Gripper()
+    from communication.gripper_can import CanSpeedMotor
+
+    return Gripper(CanSpeedMotor(GRIPPER_CAN_CONFIG))

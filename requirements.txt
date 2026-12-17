@@ -6,4 +6,5 @@ torch==2.1.0
 torchvision==0.16.0
 detectron2@git+https://github.com/facebookresearch/detectron2.git@v0.6
 paho-mqtt==1.6.1
+python-can>=4.3,<5
 Robotic_Arm

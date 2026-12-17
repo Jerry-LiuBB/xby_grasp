@@ -1,0 +1,67 @@
+import math
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.join(r"d:\lora_grasp", ".pydeps_cam"))
+sys.path.insert(0, r"d:\lora_grasp")
+
+from robot.realman_robot import RealManRobot
+from utils.rigid_transform import pose_difference, pose_to_transform
+
+DISTANCE_M = 0.08
+SPEED = 2
+STEP_M = 0.02
+
+
+def interpolate_pose(start, end, fraction):
+    start = np.asarray(start, float)
+    end = np.asarray(end, float)
+    position = start[:3] + (end[:3] - start[:3]) * fraction
+    r_start = cv2.Rodrigues(start[3:])[0]
+    r_end = cv2.Rodrigues(end[3:])[0]
+    relative = cv2.Rodrigues(r_end @ r_start.T)[0].reshape(3)
+    rotation = cv2.Rodrigues(relative * fraction)[0] @ r_start
+    return np.concatenate([position, cv2.Rodrigues(rotation)[0].reshape(3)]).tolist()
+
+
+robot = RealManRobot()
+print("connect:", robot.connect())
+pose_a = robot.get_current_pose()
+time.sleep(0.4)
+pose_b = robot.get_current_pose()
+delta, angle = pose_difference(pose_to_transform(pose_a), pose_to_transform(pose_b))
+print("current:", np.round(pose_b, 4).tolist(), f"stationary={delta * 1000:.2f}mm/{angle:.2f}deg")
+if delta > 0.001 or angle > 0.2:
+    raise SystemExit("robot is not stationary; aborting")
+
+current = list(pose_b)
+rotation = pose_to_transform(current)[:3, :3]
+tool_z = rotation @ np.array([0.0, 0.0, 1.0])
+if tool_z[2] > 0.6:
+    raise SystemExit(f"refusing: tool Z points upward {np.round(tool_z, 3).tolist()}")
+target = list(current)
+target[:3] = (np.array(current[:3]) + DISTANCE_M * tool_z).tolist()
+print("tool/camera Z:", np.round(tool_z, 4).tolist())
+print("target:", np.round(target, 4).tolist())
+print("base Z component:", round(float(DISTANCE_M * tool_z[2]) * 1000, 2), "mm")
+
+steps = max(1, int(math.ceil(DISTANCE_M / STEP_M)))
+try:
+    for index in range(1, steps + 1):
+        pose = interpolate_pose(current, target, index / steps)
+        if not robot.movel(pose, v=SPEED, r=0, block=1):
+            raise RuntimeError(f"movel failed at step {index}")
+        actual = robot.get_current_pose()
+        tracked, tracked_angle = pose_difference(pose_to_transform(actual), pose_to_transform(pose))
+        print(f"  step {index}/{steps}: actual={np.round(actual, 4).tolist()} "
+              f"error={tracked * 1000:.1f}mm/{tracked_angle:.2f}deg")
+        if tracked > 0.005 or tracked_angle > 1.0:
+            raise RuntimeError("tracking error too large")
+    print("8cm insertion complete; gripper not actuated")
+finally:
+    print("err:", robot._get_current_state().get("err"))
+    robot.disconnect()

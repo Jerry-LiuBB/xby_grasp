@@ -3,7 +3,7 @@ import os
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 ROBOT_CONFIG = {
-    "host": "192.168.1.10",
+    "host": "192.168.1.18",
     "port": 8080,
     "timeout": 10,
     "sdk_timeout_ms": 10000,
@@ -44,16 +44,74 @@ CAMERA_CONFIG = {
     "temporal_filter_delta": 20,
 }
 
+# The gripper is a single CAN servo motor driven in speed mode.  Verified on
+# site with the USBCANFD-200U (ZCANPRO): +10 RPM closes the fingers and
+# -10 RPM releases them.  There is no position/limit feedback in the supplied
+# protocol, so open/close runs for a fixed travel time and then commands
+# 0 RPM (the controller requires the 0 RPM stop ~1 s after closing to avoid
+# stalling the motor).
 GRIPPER_CONFIG = {
-    "open_angle": 0,
-    "close_angle": 5000,
-    "default_speed": 50,
+    "open_speed_rpm": -10,
+    "close_speed_rpm": 10,
+    "open_duration_s": 1.0,
+    "close_duration_s": 1.0,
 }
 
-# The confirmed hardware interface exposes both the gripper and the light
-# through the supplier's MQTT-to-CAN gateway.  The concrete gateway topics and
-# payloads are deployment values and must be injected by the hardware adapter;
-# the runtime must never fall back to the old direct TCP gripper protocol.
+# CAN frames from docs/电机速度控制指令.xlsx.
+#   0x001  02 49 00  close IAP online update   -> 0x101 02 49 01
+#   0x001  02 30 02  enter speed mode          -> 0x101 02 30 01
+#   0x301  int32 LE  speed in 0.002 RPM units, cyclic every 20 ms
+#   0x501  feedback, printed/recorded for diagnostics
+# Arbitration 1 Mbps / data 5 Mbps means CAN FD must be enabled on the adapter.
+GRIPPER_CAN_CONFIG = {
+    "enabled": True,
+    # CAN backend: "zlgcan" uses the bundled zlgcan-driver (USBCANFD-200U,
+    # 64-bit zlgcan.dll under .pydeps_cam/zlgcan_library); "pcan"/"socketcan"
+    # etc. go through python-can's standard interfaces.
+    "interface": "zlgcan",
+    "channel": 0,
+    "device_type": 41,  # ZCAN_USBCANFD_200U
+    "device_index": 0,
+    "bitrate": 1_000_000,
+    "fd": True,
+    "data_bitrate": 5_000_000,
+    "resistance": 1,  # 120R terminal resistor on for the ZLG adapter
+    "command_id": 0x001,
+    "ack_id": 0x101,
+    "speed_id": 0x301,
+    "feedback_id": 0x501,
+    # 10 RPM is encoded as 0x00001388 (5000 decimal): 500 raw units per RPM.
+    "raw_per_rpm": 500.0,
+    "command_period_s": 0.02,
+    "handshake_timeout_s": 1.0,
+    "receive_timeout_s": 0.1,
+    # Keep sending 0 RPM for this long before closing the cyclic sender.
+    "stop_hold_s": 0.1,
+    # Extra python-can Bus keyword arguments, e.g. data timing/sample point.
+    "bus_kwargs": {},
+}
+
+# The 20261203 sample-can interface switches the arm tool-end power output to
+# 24 V for a fixed duration, then back to 0 V.  Implemented through
+# rm_set_tool_voltage (0=0V 1=5V 2=12V 3=24V).  Verified mapping:
+#   motor1_extend 1000ms / motor2_extend 1500ms / unlock 2000ms /
+#   motor1_retract 2500ms / motor2_retract 3000ms
+SAMPLE_CAN_CONFIG = {
+    "voltage_type": 3,       # ON level: 24 V
+    "voltage_off_type": 0,   # idle level: output off
+    "actions": {
+        "none": {"duration_ms": 0},
+        "motor1_extend": {"duration_ms": 1000},
+        "motor2_extend": {"duration_ms": 1500},
+        "unlock": {"duration_ms": 2000},
+        "motor1_retract": {"duration_ms": 2500},
+        "motor2_retract": {"duration_ms": 3000},
+    },
+    "operation_timeout_s": 10.0,
+}
+
+# Optional supplier MQTT-to-CAN gateway retained for the light device only;
+# the gripper no longer uses it.
 CAN_GATEWAY_CONFIG = {
     "enabled": False,
     "host": "127.0.0.1",
@@ -61,8 +119,6 @@ CAN_GATEWAY_CONFIG = {
     "username": None,
     "password": None,
     "keepalive_s": 30,
-    "gripper_command_topic": None,
-    "gripper_response_topic": None,
     "light_command_topic": None,
     "light_response_topic": None,
     "response_timeout_s": 5.0,
@@ -108,6 +164,13 @@ MODE_CONFIG = {
     "manual_min_speed": 1,
     "manual_max_speed": 30,
     "manual_joint_count": 6,
+    # Continuous jog: each jog message carries six lever states.  Angular
+    # speed = manual_jog_deg_per_s_per_percent * speed_percent degrees/second.
+    # Frames stream over movej_fd (CANFD transparent transmission) at 50 ms
+    # (20 Hz); low follow is used because high follow requires <= 10 ms.
+    "manual_jog_period_s": 0.05,
+    "manual_jog_deg_per_s_per_percent": 0.2,
+    "manual_jog_max_step_deg": 0.60,
 }
 
 DETECTRON2_CONFIG = {

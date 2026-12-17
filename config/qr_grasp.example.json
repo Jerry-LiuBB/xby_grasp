@@ -49,8 +49,10 @@
       "grasp_center_offset_marker_m": [-0.05, 0.0, 0.0],
       "approach_offset_marker_m": null,
       "approach_offset_tcp_m": null,
+      "approach_axis_marker": [1.0, 0.0, 0.0],
+      "approach_distance_m": null,
       "lift_offset_base_m": null,
-      "notes": "30 mm printed square including four-module quiet zone; measure the 21.724 mm symbol boundary after printing."
+      "notes": "QR is on the right support bracket. approach_axis_marker points away from the can along the gripper closing axis; measure the distance after teaching, or fill approach_offset_tcp_m directly."
     },
     "CAN_B": {
       "can_type": "can_b",
@@ -62,8 +64,10 @@
       "grasp_center_offset_marker_m": [-0.05, 0.0, 0.0],
       "approach_offset_marker_m": null,
       "approach_offset_tcp_m": null,
+      "approach_axis_marker": [1.0, 0.0, 0.0],
+      "approach_distance_m": null,
       "lift_offset_base_m": null,
-      "notes": "Independent marker-to-TCP calibration for this can type."
+      "notes": "Independent marker-to-TCP calibration for this can type; same bracket-side QR placement."
     }
   }
 }

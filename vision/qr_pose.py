@@ -4,6 +4,11 @@ import math
 import cv2
 import numpy as np
 
+try:
+    import zxingcpp
+except ImportError:  # optional; OpenCV remains the primary decoder
+    zxingcpp = None
+
 from utils.rigid_transform import pose_difference, transform_to_pose
 
 
@@ -53,7 +58,7 @@ class QRPoseDetector:
         return ideal, np.zeros(5)
 
     def estimate_pose(self, corners, size_m, camera_matrix, distortion, depth_image=None, depth_scale=0.001,
-                      distortion_model=None):
+                      distortion_model=None, base_rotation=None):
         points = np.asarray(corners, np.float64).reshape(4, 2)
         matrix = np.asarray(camera_matrix, np.float64)
         distortion = np.asarray(distortion, np.float64)
@@ -82,6 +87,11 @@ class QRPoseDetector:
             camera_points = objects @ rotation.T + translation
             if not np.isfinite(camera_points).all() or np.min(camera_points[:, 2]) <= 0:
                 continue
+            # Marker Z points into the label.  The camera must be on the
+            # negative-Z side; this rejects IPPE's mirrored solution.
+            camera_in_marker = -rotation.T @ translation
+            if camera_in_marker[2] >= 0:
+                continue
             distance = float(translation[2])
             if not self.options.get("min_distance_m", 0.15) <= distance <= self.options.get("max_distance_m", 1.5):
                 continue
@@ -100,13 +110,38 @@ class QRPoseDetector:
                           "reprojection_error_px": error, "tilt_deg": tilt, "distance_m": distance})
         if not valid:
             return {"pose_valid": False, "reason": "qr_pose_quality_failed"}
-        valid.sort(key=lambda item: item["reprojection_error_px"])
-        best = valid[0]
-        for other in valid[1:]:
-            angle = pose_difference(best["T_camera_marker"], other["T_camera_marker"])[1]
-            gap = other["reprojection_error_px"] - best["reprojection_error_px"]
-            if angle > self.options.get("ambiguity_rotation_deg", 12) and gap < self.options.get("ambiguity_error_gap_px", 0.15):
-                return {"pose_valid": False, "reason": "qr_pose_ambiguous"}
+
+        # A flat label on a vertical bracket has a horizontal normal (marker Z
+        # points into the label).  When the camera-to-base rotation is known,
+        # use that physical prior to resolve IPPE's two near-equal solutions.
+        prefer_horizontal = bool(self.options.get("prefer_horizontal_normal")) and base_rotation is not None
+        if prefer_horizontal:
+            rotation_base = np.asarray(base_rotation, np.float64)
+            for item in valid:
+                rotation = np.asarray(item["T_camera_marker"])[:3, :3]
+                normal_base = rotation_base @ rotation[:, 2]
+                item["normal_horizontal_deg"] = math.degrees(
+                    math.asin(min(1.0, abs(float(normal_base[2])))))
+            valid.sort(key=lambda item: (item["normal_horizontal_deg"], item["reprojection_error_px"]))
+            clear_winner = len(valid) < 2 or (
+                valid[1]["normal_horizontal_deg"] - valid[0]["normal_horizontal_deg"]
+                >= self.options.get("horizontal_normal_gap_deg", 5.0))
+            if not clear_winner:
+                # Both branches are equally horizontal; fall back to the
+                # reprojection-based ambiguity rejection below.
+                valid.sort(key=lambda item: item["reprojection_error_px"])
+            best = valid[0]
+        else:
+            valid.sort(key=lambda item: item["reprojection_error_px"])
+            best = valid[0]
+            clear_winner = False
+
+        if not clear_winner:
+            for other in valid[1:]:
+                angle = pose_difference(best["T_camera_marker"], other["T_camera_marker"])[1]
+                gap = other["reprojection_error_px"] - best["reprojection_error_px"]
+                if angle > self.options.get("ambiguity_rotation_deg", 12) and gap < self.options.get("ambiguity_error_gap_px", 0.15):
+                    return {"pose_valid": False, "reason": "qr_pose_ambiguous"}
         pose = np.asarray(best["T_camera_marker"])
         best["translation_m"] = pose[:3, 3].tolist()
         best["rotation_rpy_deg"] = np.degrees(transform_to_pose(pose)[3:]).tolist()
@@ -132,17 +167,44 @@ class QRPoseDetector:
                         "pnp_depth_m": best["distance_m"]}
         return best
 
+    @staticmethod
+    def _decode_zxing(image):
+        """Decode small/blurry QR codes that OpenCV's decoder misses."""
+        if zxingcpp is None:
+            return []
+        decoded = []
+        for result in zxingcpp.read_barcodes(image):
+            text = (result.text or "").strip()
+            if not text or "QR" not in str(result.format).upper():
+                continue
+            position = result.position
+            try:
+                points = np.array([
+                    [position.top_left.x, position.top_left.y],
+                    [position.top_right.x, position.top_right.y],
+                    [position.bottom_right.x, position.bottom_right.y],
+                    [position.bottom_left.x, position.bottom_left.y],
+                ], np.float64)
+            except (AttributeError, TypeError):
+                continue
+            decoded.append((text, points))
+        return decoded
+
     def detect(self, image, camera_matrix=None, distortion=None, depth_image=None, depth_scale=0.001,
-               distortion_model=None):
+               distortion_model=None, base_rotation=None):
         ok, payloads, corners, _ = self.decoder.detectAndDecodeMulti(image)
-        detections = []
-        if not ok or corners is None:
+        decoded = []
+        if ok and corners is not None:
+            decoded = [(payload, points) for payload, points in zip(payloads, corners) if payload]
+        if not decoded:
             # Some OpenCV versions detect small single symbols more reliably here.
             payload, points, _ = self.decoder.detectAndDecode(image)
-            payloads, corners = ([payload], points) if payload and points is not None else ([], [])
-        for payload, points in zip(payloads, corners):
-            if not payload:
-                continue
+            if payload and points is not None:
+                decoded = [(payload, points)]
+        if not decoded:
+            decoded = self._decode_zxing(image)
+        detections = []
+        for payload, points in decoded:
             points = np.asarray(points).reshape(4, 2)
             can = self.cans.get(payload)
             detection = {"payload": payload, "known": can is not None, "corners": points.tolist(),
@@ -152,7 +214,8 @@ class QRPoseDetector:
                 if camera_matrix is not None:
                     detection.update(self.estimate_pose(points, can["marker_size_m"], camera_matrix,
                                                         [] if distortion is None else distortion,
-                                                        depth_image, depth_scale, distortion_model))
+                                                        depth_image, depth_scale, distortion_model,
+                                                        base_rotation))
                     if detection.get("pose_valid"):
                         detection.pop("reason", None)
             detections.append(detection)
@@ -169,12 +232,19 @@ class QRPoseDetector:
         return result
 
     @staticmethod
-    def draw(image, detections):
+    def draw(image, detections, camera_matrix=None):
         display = image.copy()
         for detection in detections:
             corners = np.rint(detection["corners"]).astype(np.int32)
             color = (0, 255, 0) if detection.get("pose_valid") else (0, 165, 255)
             cv2.polylines(display, [corners], True, color, 2)
+            if camera_matrix is not None and detection.get("pose_valid") and detection.get("T_camera_marker") is not None:
+                pose = np.asarray(detection["T_camera_marker"], dtype=np.float64)
+                rvec = cv2.Rodrigues(pose[:3, :3])[0]
+                tvec = pose[:3, 3].reshape(3, 1)
+                # X red, Y green, Z blue (OpenCV convention); 6 cm axes.
+                cv2.drawFrameAxes(display, np.asarray(camera_matrix, np.float64), None,
+                                  rvec, tvec, 0.06, 2)
             lines = [f"{detection['payload']} {detection.get('reason', 'pose OK')}"]
             if detection.get("pose_valid"):
                 x, y, z = detection["translation_m"]

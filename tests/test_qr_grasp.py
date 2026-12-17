@@ -16,8 +16,9 @@ import cv2
 import numpy as np
 
 from communication.qr_runtime import QRRecognitionRuntime
-from utils.qr_grasp import (camera_marker_in_base, load_config, plan_grasp,
-                            set_marker_size, teach_center_tcp, teach_marker_tcp, validate_motion_config)
+from utils.qr_grasp import (camera_marker_in_base, load_config, plan_grasp, read_robot_pose,
+                            sdk_pose_from_tcp, set_marker_size, teach_center_tcp, teach_marker_tcp,
+                            tcp_pose_from_sdk, validate_motion_config)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform, transform, transform_to_pose
 from vision.qr_pose import QRPoseDetector
 
@@ -141,6 +142,26 @@ class QRGeometryTests(unittest.TestCase):
             plan_grasp(config,detected,[0,0,.3,0,0,0])
         with self.assertRaises(ValueError):
             validate_motion_config(load_config())
+
+    def test_sdk_tool_frame_identity_and_tcp_conversion(self):
+        class FakeRobot:
+            def __init__(self, pose):
+                self.pose = pose
+            def get_current_pose(self):
+                return self.pose
+
+        config = calibrated_config()
+        config["T_flange_tcp"] = pose_to_transform([0, 0, .12, 0, 0, .1]).tolist()
+        config["T_sdk_tcp"] = np.eye(4).tolist()
+        sdk_pose = [.2, .1, .3, .2, -.1, .4]
+        config["robot_pose_frame"] = "flange"
+        np.testing.assert_allclose(read_robot_pose(FakeRobot(sdk_pose), config), sdk_pose, atol=1e-10)
+        config["robot_pose_frame"] = "tcp"
+        tcp_pose = read_robot_pose(FakeRobot(sdk_pose), config)
+        expected = transform_to_pose(pose_to_transform(sdk_pose) @ np.array(config["T_flange_tcp"]))
+        np.testing.assert_allclose(tcp_pose, expected, atol=1e-10)
+        np.testing.assert_allclose(sdk_pose_from_tcp(config, tcp_pose), sdk_pose, atol=1e-10)
+        np.testing.assert_allclose(tcp_pose_from_sdk(config, sdk_pose), tcp_pose, atol=1e-10)
 
     def test_handeye_synthetic_fixed_target(self):
         from scripts.qr_tool import handeye

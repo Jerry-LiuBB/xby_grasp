@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 
 
 PROTOCOL_NAME = "xby.target_recognition.mqtt"
-PROTOCOL_VERSION = "0.3"
+PROTOCOL_VERSION = "0.4"
 
 
 def utc_timestamp() -> str:
@@ -49,6 +49,22 @@ class TopicFactory:
     @property
     def manual_joint_response(self) -> str:
         return f"{self.prefix}/up/manual/joint/response"
+
+    @property
+    def manual_jog_request(self) -> str:
+        return f"{self.prefix}/down/manual/joint/jog/request"
+
+    @property
+    def manual_jog_response(self) -> str:
+        return f"{self.prefix}/up/manual/joint/jog/response"
+
+    @property
+    def sample_can_request(self) -> str:
+        return f"{self.prefix}/down/sample_can/request"
+
+    @property
+    def sample_can_response(self) -> str:
+        return f"{self.prefix}/up/sample_can/response"
 
     @property
     def recognize_request(self) -> str:

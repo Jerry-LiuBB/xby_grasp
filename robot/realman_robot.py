@@ -101,6 +101,25 @@ class RealManRobot:
         ret = self.arm.rm_movej(joint, int(v), int(r), int(trajectory_connect), int(block))
         return self._sdk_ok(ret, "rm_movej")
 
+    def movej_fd(self, joint, follow=False, expand=0, trajectory_mode=0, radio=0):
+        """CANFD transparent joint transmission (rm_movej_canfd).
+
+        ``follow=True`` (high follow) requires a send period of 10 ms or less;
+        the 20 Hz jog loop runs at 50 ms, so it defaults to low follow.
+        """
+        self._ensure_connected()
+        joint = self._normalize_joint(joint)
+        # rm_movej_canfd builds a (c_float * 7) array: pad 6-DOF targets.
+        joint = (list(joint) + [0.0] * 7)[:7]
+        ret = self.arm.rm_movej_canfd(
+            joint,
+            bool(follow),
+            float(expand),
+            int(trajectory_mode),
+            int(radio),
+        )
+        return self._sdk_ok(ret, "rm_movej_canfd")
+
     def get_current_pose(self):
         state = self._get_current_state()
         if state is None:
@@ -164,6 +183,45 @@ class RealManRobot:
             return False
         self.default_speed = int(speed)
         return True
+
+    def set_tool_do(self, io_num, state):
+        """Tool-end digital output: state 1 = high (24 V), 0 = low."""
+        self._ensure_connected()
+        return self._sdk_ok(
+            self.arm.rm_set_tool_do_state(int(io_num), int(state)),
+            "rm_set_tool_do_state",
+        )
+
+    def set_do(self, io_num, state):
+        """Controller digital output: state 1 = high, 0 = low."""
+        self._ensure_connected()
+        return self._sdk_ok(
+            self.arm.rm_set_do_state(int(io_num), int(state)),
+            "rm_set_do_state",
+        )
+
+    def set_voltage(self, voltage_type):
+        """Tool-end power output level: 0=0V, 1=5V, 2=12V, 3=24V.
+
+        The tool-end DO high level voltage follows this configuration.
+        """
+        self._ensure_connected()
+        return self._sdk_ok(
+            self.arm.rm_set_tool_voltage(int(voltage_type)),
+            "rm_set_tool_voltage",
+        )
+
+    def get_voltage(self):
+        self._ensure_connected()
+        try:
+            code, voltage = self.arm.rm_get_tool_voltage()
+        except Exception as exc:
+            print(f"rm_get_tool_voltage failed: {exc}")
+            return None
+        if code == 0:
+            return voltage
+        print(f"rm_get_tool_voltage failed, SDK return code: {code}")
+        return None
 
     def _ensure_connected(self):
         if not self._connected or self.arm is None:

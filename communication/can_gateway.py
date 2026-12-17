@@ -1,10 +1,8 @@
-"""Configurable MQTT-to-CAN device gateway adapters.
+"""Configurable MQTT-to-CAN gateway adapter for the light device.
 
-The hardware reply confirms that the supplier owns the MQTT-to-CAN bridge,
-but it does not include its concrete topics or acknowledgement schema.  This
-module keeps that boundary configurable and fails closed when the topics are
-not supplied.  Once the supplier publishes the exact contract, only the
-payload mapping in this adapter should need adjustment.
+The gripper now uses the direct CAN speed-mode driver in
+``communication.gripper_can``.  The supplier's MQTT-to-CAN gateway remains
+available for the switch-only light because its CAN/WiFi topology is unchanged.
 """
 
 import json
@@ -19,8 +17,6 @@ except ImportError as exc:  # pragma: no cover - optional hardware dependency
     PAHO_IMPORT_ERROR = exc
 else:
     PAHO_IMPORT_ERROR = None
-
-from gripper.gripper import Gripper
 
 
 class MqttCanTransport:
@@ -124,13 +120,6 @@ class MqttCanTransport:
                 return
             waiter["response"] = response
             waiter["event"].set()
-
-
-class CanMqttGripper(Gripper):
-    """Gripper implementation backed by the configurable CAN gateway."""
-
-    def __init__(self, transport: MqttCanTransport):
-        super().__init__(transport=transport)
 
 
 class CanMqttLight:

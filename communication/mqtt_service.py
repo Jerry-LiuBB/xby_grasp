@@ -70,6 +70,8 @@ class TargetRecognitionMqttService:
             self.stop()
             self.client.loop_stop()
             self.client.disconnect()
+            if hasattr(self.runtime, "shutdown"):
+                self.runtime.shutdown()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -167,6 +169,34 @@ class TargetRecognitionMqttService:
                     name=f"manual-motion-{request.message_id[:8]}",
                     daemon=True,
                 ).start()
+        elif topic == self.topics.manual_jog_request:
+            payload = self.runtime.manual_jog(
+                directions=request.payload.get("directions"),
+                speed=request.payload.get("speed_percent", 10),
+                timeout_ms=request.payload.get("timeout_ms", 15000),
+            )
+            self.publish(self.topics.manual_jog_response, response_envelope(request, payload), qos=1)
+            self.publish_status(retain=True)
+        elif topic == self.topics.sample_can_request:
+            # The pulse lasts up to 3 s.  Run it in a worker so stop and
+            # emergency_stop messages can still be processed by paho.
+            def run_sample() -> None:
+                try:
+                    payload = self.runtime.sample_can(
+                        action=request.payload.get("action"),
+                        timeout_ms=request.payload.get("timeout_ms", 15000),
+                    )
+                except Exception as exc:
+                    LOGGER.exception("sample-can action failed")
+                    payload = {"accepted": False, "code": "motion_failed", "message": str(exc)}
+                self.publish(self.topics.sample_can_response, response_envelope(request, payload), qos=1)
+                self.publish_status(retain=True)
+
+            threading.Thread(
+                target=run_sample,
+                name=f"sample-can-{request.message_id[:8]}",
+                daemon=True,
+            ).start()
         elif topic == self.topics.status_get:
             self.publish_status(correlation_id=request.message_id, retain=True)
         elif topic == self.topics.recognize_request:

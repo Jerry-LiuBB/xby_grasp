@@ -14,7 +14,8 @@ import numpy as np
 
 from utils.qr_grasp import (DEFAULT_QR_CONFIG, camera_marker_in_base, load_config,
                             plan_grasp, read_robot_pose, save_config, set_marker_size,
-                            teach_center_tcp, teach_marker_tcp, validate_observation)
+                            tcp_pose_from_sdk, teach_center_tcp, teach_marker_tcp,
+                            validate_observation)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform, transform
 from vision.qr_pose import QRPoseDetector
 
@@ -144,7 +145,7 @@ def preview(args):
                         print(f"{item['payload']}: X={x:.4f} Y={y:.4f} Z={z:.4f} m  "
                               f"Range={item['range_m']:.4f} m  RPY=({roll:.1f}, {pitch:.1f}, {yaw:.1f}) deg", flush=True)
                 last_report = time.monotonic()
-            display = detector.draw(color, detections)
+            display = detector.draw(color, detections, calibration["camera_matrix"])
             cv2.putText(display, "S: Save observation   Q: Quit", (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
             cv2.imshow("QR Preview", display)
             key = cv2.waitKey(1) & 0xff
@@ -279,12 +280,15 @@ def main():
             write_json(args.output, result)
         print(json.dumps(result, indent=2))
     elif args.command == "read-pose":
+        config = load_config(args.config)
         robot = connect_robot()
         try:
-            pose = robot.get_current_pose()
-            pose_to_transform(pose)
-            write_json(args.output, {"tcp_pose": pose, "unit": "m_rad", "timestamp": time.time()})
-            print("Saved TCP pose:", args.output)
+            raw = robot.get_current_pose()
+            pose_to_transform(raw)
+            pose = tcp_pose_from_sdk(config, raw)
+            write_json(args.output, {"tcp_pose": pose, "unit": "m_rad",
+                                     "raw_sdk_pose": raw, "timestamp": time.time()})
+            print("Saved gripper TCP pose:", args.output)
         finally:
             robot.disconnect()
     else:

@@ -12,12 +12,12 @@ from config.config import GRASP_CONFIG, OBJECT_CONFIG, DEBUG_CONFIG
 def legacy_main():
     from camera.realsense_camera import RealSenseCamera
     from robot.realman_robot import RealManRobot
-    from gripper.gripper import Gripper
+    from gripper.gripper import create_gripper
     from vision.object_detection import ObjectDetector
     from utils.coordinate_transform import CoordinateTransform
     camera = RealSenseCamera()
     robot = RealManRobot()
-    gripper = Gripper()
+    gripper = create_gripper()
     detector = ObjectDetector()
     transform = CoordinateTransform()
 
@@ -54,9 +54,6 @@ def legacy_main():
         camera.stop()
         return
     print("Gripper connected successfully")
-
-    gripper.set_rm_plus_mode(115200)
-    time.sleep(0.5)
 
     try:
         while True:

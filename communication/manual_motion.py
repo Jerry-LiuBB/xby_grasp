@@ -16,6 +16,21 @@ DEFAULT_MODE_CONFIG = {
     "manual_min_speed": 1,
     "manual_max_speed": 30,
     "manual_joint_count": 6,
+    "manual_jog_period_s": 0.1,
+    "manual_jog_deg_per_s_per_percent": 0.2,
+    "manual_jog_max_step_deg": 0.60,
+}
+
+JOG_DIRECTIONS = ("increase", "hold", "decrease")
+
+# Durations defined by docs/MQTT接口通信协议（20261203新增）12.2.
+SAMPLE_CAN_ACTION_DURATIONS_MS = {
+    "none": 0,
+    "motor1_extend": 1000,
+    "motor2_extend": 1500,
+    "unlock": 2000,
+    "motor1_retract": 2500,
+    "motor2_retract": 3000,
 }
 
 
@@ -43,7 +58,7 @@ def validate_mode_switch(requested, current_mode, current_task_id, system_state,
             "mode": current_mode,
             "message": "stop or finish the active task before switching mode",
         }
-    if system_state == "manual_moving":
+    if system_state in ("manual_moving", "manual_jogging"):
         return None, {
             "accepted": False,
             "code": "motion_active",
@@ -143,3 +158,65 @@ def validate_manual_joint_command(joints, speed, joint_unit, blend_radius, mode_
         "speed_percent": speed_value,
         "blend_radius_percent": blend_value,
     }, None
+
+
+def validate_jog_command(directions, speed, mode_config):
+    """Validate a ``manual/joint/jog/request`` payload.
+
+    Returns (normalized_command, error_payload).  The direction order is joint
+    1..N, matching ``manual_joint_count``.
+    """
+    joint_count = int(mode_config["manual_joint_count"])
+    if not isinstance(directions, (list, tuple)) or len(directions) != joint_count:
+        return None, {
+            "accepted": False,
+            "code": "invalid_direction_count",
+            "message": f"directions must contain {joint_count} values",
+        }
+
+    normalized = []
+    for value in directions:
+        direction = str(value or "").strip().lower()
+        if direction not in JOG_DIRECTIONS:
+            return None, {
+                "accepted": False,
+                "code": "invalid_direction",
+                "message": f"direction must be one of: {', '.join(JOG_DIRECTIONS)}",
+            }
+        normalized.append(direction)
+
+    default_speed = int(mode_config["manual_default_speed"])
+    min_speed = int(mode_config["manual_min_speed"])
+    max_speed = int(mode_config["manual_max_speed"])
+    try:
+        speed_value = default_speed if speed is None else int(speed)
+    except (TypeError, ValueError):
+        return None, {
+            "accepted": False,
+            "code": "invalid_speed",
+            "message": "speed_percent must be an integer",
+        }
+
+    if not min_speed <= speed_value <= max_speed:
+        return None, {
+            "accepted": False,
+            "code": "invalid_speed",
+            "message": f"speed must be between {min_speed} and {max_speed} percent",
+        }
+
+    return {
+        "directions": normalized,
+        "speed_percent": speed_value,
+    }, None
+
+
+def validate_sample_can_action(action):
+    """Validate a ``sample_can/request`` action and return its duration."""
+    value = str(action or "").strip().lower()
+    if value not in SAMPLE_CAN_ACTION_DURATIONS_MS:
+        return None, {
+            "accepted": False,
+            "code": "invalid_action",
+            "message": f"action must be one of: {', '.join(SAMPLE_CAN_ACTION_DURATIONS_MS)}",
+        }
+    return {"action": value, "duration_ms": SAMPLE_CAN_ACTION_DURATIONS_MS[value]}, None

@@ -27,6 +27,8 @@ def main() -> None:
             "set_auto",
             "set_manual",
             "manual_joint",
+            "manual_jog",
+            "sample_can",
             "recognize",
             "hole_recognize",
             "grasp",
@@ -35,7 +37,19 @@ def main() -> None:
         default="recognize",
     )
     parser.add_argument("--joints", nargs=6, type=float, help="Six joint targets for manual_joint")
-    parser.add_argument("--speed", type=int, default=10, help="Manual joint speed percent")
+    parser.add_argument(
+        "--directions",
+        nargs=6,
+        default=["increase", "hold", "hold", "hold", "hold", "hold"],
+        help="Six jog directions: increase/hold/decrease",
+    )
+    parser.add_argument(
+        "--action",
+        default="motor1_extend",
+        choices=["none", "motor1_extend", "motor2_extend", "unlock", "motor1_retract", "motor2_retract"],
+        help="Sample-can action",
+    )
+    parser.add_argument("--speed", type=int, default=10, help="Manual joint/jog speed percent")
     parser.add_argument("--target-id", help="QR payload, e.g. CAN_A or CAN_B, with the QR hardware backend")
     args = parser.parse_args()
 
@@ -72,6 +86,21 @@ def main() -> None:
             "speed_percent": args.speed,
             "blend_radius_percent": 0,
             "block": True,
+        }
+    elif args.task == "manual_jog":
+        topic = topics.manual_jog_request
+        payload = {
+            "command_id": f"cmd-jog-{uuid.uuid4()}",
+            "directions": args.directions,
+            "speed_percent": args.speed,
+            "timeout_ms": 15000,
+        }
+    elif args.task == "sample_can":
+        topic = topics.sample_can_request
+        payload = {
+            "command_id": f"cmd-sample-{uuid.uuid4()}",
+            "action": args.action,
+            "timeout_ms": 15000,
         }
     elif args.task in {"recognize", "hole_recognize"}:
         topic = topics.recognize_request

@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .venv*/
+/.pydeps_cam/
 
 # Local captures, annotations, and review outputs
 /dataset/images/
@@ -16,3 +17,8 @@ __pycache__/
 /dataset/qr_observations/
 /config/qr_grasp.local.json
 /config/*.bak
+
+# Temporary debug captures and CAD scratch work
+/_tmp_shot/
+/_tmp_step/
+/_cad_tmp/

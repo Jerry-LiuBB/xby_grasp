@@ -4,20 +4,33 @@ from typing import Any, Dict, Optional
 
 from .manual_motion import (
     merge_mode_config,
+    validate_jog_command,
     validate_manual_joint_command,
     validate_manual_motion_allowed,
     validate_mode_switch,
+    validate_sample_can_action,
 )
 from .module_config import ModuleConfig, validate_light_command
+from .sample_can import SampleCanBusyError, SampleCanDeviceError
 
 try:
-    from config.config import CAN_GATEWAY_CONFIG, CAMERA_CONFIG, GRASP_CONFIG, MODE_CONFIG, OBJECT_CONFIG
+    from config.config import (
+        CAMERA_CONFIG,
+        CAN_GATEWAY_CONFIG,
+        GRASP_CONFIG,
+        GRIPPER_CAN_CONFIG,
+        MODE_CONFIG,
+        OBJECT_CONFIG,
+        SAMPLE_CAN_CONFIG,
+    )
 except ImportError:  # pragma: no cover - keep module importable outside project scripts
     CAN_GATEWAY_CONFIG = {"enabled": False}
     CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
     GRASP_CONFIG = {}
+    GRIPPER_CAN_CONFIG = {"enabled": False}
     OBJECT_CONFIG = {}
     MODE_CONFIG = {}
+    SAMPLE_CAN_CONFIG = {"enabled": False}
 
 
 class HardwareRecognitionRuntime:
@@ -29,11 +42,10 @@ class HardwareRecognitionRuntime:
     Robotic_Arm SDK) are imported lazily so this module can be imported safely
     on any machine.
 
-    The global camera, CAN-backed gripper gateway, and CAN-backed light gateway
-    are optional injectables.  The confirmed hardware integration exposes the
-    gripper and light through a supplier MQTT-to-CAN gateway, so this runtime
-    no longer creates the old direct TCP gripper client by default.  A light
-    device must implement `set_light(on: bool) -> bool`.
+    The global camera, CAN gripper motor, and sample-can actuator are optional
+    injectables.  The gripper is driven directly over CAN in speed mode; the
+    supplier MQTT-to-CAN gateway is retained only for the switch-only light.
+    A light device must implement `set_light(on: bool) -> bool`.
     """
 
     def __init__(
@@ -74,6 +86,9 @@ class HardwareRecognitionRuntime:
         self._robot_connected = False
         self._gripper_connected = False
         self._pending_manual_motion: Optional[Dict[str, Any]] = None
+        self._jog: Optional[Any] = None
+        self._sample_can: Optional[Any] = None
+        self._sample_can_connected = False
 
     # ------------------------------------------------------------------
     # device wiring (lazy imports keep this module light)
@@ -98,32 +113,38 @@ class HardwareRecognitionRuntime:
     def _ensure_gripper(self) -> bool:
         if self._gripper is not None:
             return True
-        gateway = CAN_GATEWAY_CONFIG
-        if gateway.get("enabled"):
-            try:
-                from communication.can_gateway import CanMqttGripper, MqttCanTransport
+        if not GRIPPER_CAN_CONFIG.get("enabled"):
+            self._device_errors["gripper"] = (
+                "gripper CAN is disabled; set GRIPPER_CAN_CONFIG['enabled']=true "
+                "and configure interface/channel for the CAN adapter"
+            )
+            return False
+        try:
+            from gripper.gripper import create_gripper
 
-                transport = MqttCanTransport(
-                    host=gateway["host"],
-                    port=gateway["port"],
-                    command_topic=gateway.get("gripper_command_topic"),
-                    response_topic=gateway.get("gripper_response_topic"),
-                    device="gripper",
-                    username=gateway.get("username"),
-                    password=gateway.get("password"),
-                    keepalive_s=gateway.get("keepalive_s", 30),
-                    timeout_s=gateway.get("response_timeout_s", 5.0),
+            self._gripper = create_gripper()
+            return True
+        except Exception as exc:  # pragma: no cover - hardware boundary
+            self._device_errors["gripper"] = str(exc)
+            return False
+
+    def _ensure_sample_can(self) -> bool:
+        if self._sample_can is not None and self._sample_can_connected:
+            return True
+        try:
+            from communication.sample_can import SampleCanActuator
+
+            if self._sample_can is None:
+                self._sample_can = SampleCanActuator(
+                    SAMPLE_CAN_CONFIG,
+                    lambda: self._robot if self._robot_connected else None,
                 )
-                self._gripper = CanMqttGripper(transport)
-                return True
-            except Exception as exc:  # pragma: no cover - hardware boundary
-                self._device_errors["gripper"] = str(exc)
-                return False
-        self._device_errors["gripper"] = (
-            "CAN gripper gateway is not configured; inject a gateway adapter "
-            "that implements connect(), open(), close(), and disconnect()"
-        )
-        return False
+            self._sample_can_connected = True
+            self._device_errors.pop("sample_can", None)
+            return True
+        except Exception as exc:  # pragma: no cover - hardware boundary
+            self._device_errors["sample_can"] = str(exc)
+            return False
 
     def _ensure_light(self) -> bool:
         if self._light_device is not None:
@@ -246,12 +267,21 @@ class HardwareRecognitionRuntime:
         else:
             errors["light"] = self._device_errors.get("light", "light device not provided")
 
+        # The sample-can pulse is driven by the arm's own digital output, so
+        # it is available as soon as the robot is connected.
+        sample_can_ok = self._ensure_sample_can()
+        if not sample_can_ok:
+            errors["sample_can"] = self._device_errors.get("sample_can", "sample-can init failed")
+        elif not robot_ok:
+            errors["sample_can"] = "sample-can output needs the robot arm connection"
+
         self._device_errors = errors
         return {
             "robot_ok": robot_ok,
             "gripper_ok": gripper_ok,
             "camera_ok": camera_ok,
             "detector_ok": detector_ok,
+            "sample_can_ok": sample_can_ok,
             "global_camera_ok": self._global_camera is not None,
             "light_ok": light_ok,
             "errors": errors,
@@ -274,7 +304,7 @@ class HardwareRecognitionRuntime:
                 "status": "rejected",
                 "success": False,
                 "failure_reason": "gripper_failed",
-                "message": "inject the confirmed MQTT-to-CAN gripper gateway before grasping",
+                "message": "configure and connect the CAN gripper before grasping",
             }
         return None
 
@@ -334,6 +364,13 @@ class HardwareRecognitionRuntime:
                 "code": "robot_fault",
                 "mode": self.operation_mode,
                 "message": self._device_errors["robot_arm"],
+            }
+        if self._jog is not None and self._jog.running:
+            return {
+                "accepted": False,
+                "code": "jog_busy",
+                "mode": self.operation_mode,
+                "message": "stop the active jog before sending a target joint command",
             }
 
         command, error = validate_manual_joint_command(
@@ -404,6 +441,127 @@ class HardwareRecognitionRuntime:
             "current_joints": list(self.current_joints),
         }
 
+    def manual_jog(self, directions: Any, speed: Any = None, timeout_ms: Any = None) -> Dict[str, Any]:
+        """Start/update/stop continuous joint jog from lever directions."""
+        error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
+        if error:
+            return error
+        if self.system_state == "fault" or "robot_arm" in self._device_errors:
+            return {
+                "accepted": False,
+                "code": "robot_fault",
+                "mode": self.operation_mode,
+                "message": self._device_errors.get("robot_arm", "robot is in fault state"),
+            }
+        command, error = validate_jog_command(directions, speed, self.mode_config)
+        if error:
+            return error
+        if self._pending_manual_motion is not None or self.system_state == "manual_moving":
+            return {
+                "accepted": False,
+                "code": "jog_busy",
+                "mode": self.operation_mode,
+                "message": "a target joint motion is still running",
+            }
+        if not self._ensure_robot():
+            return {
+                "accepted": False,
+                "code": "robot_not_connected",
+                "message": self._device_errors.get("robot_arm", "failed to connect to RealMan arm"),
+            }
+
+        try:
+            if self._jog is None:
+                from .jog_controller import ManualJogController
+
+                self._jog = ManualJogController(self._robot, self.mode_config)
+            self._jog.update(command["directions"], command["speed_percent"])
+        except Exception as exc:
+            self.system_state = "idle"
+            return {
+                "accepted": False,
+                "code": "motion_failed",
+                "mode": self.operation_mode,
+                "message": str(exc),
+            }
+
+        if self._jog.last_error:
+            self.system_state = "idle"
+            return {
+                "accepted": False,
+                "code": self._jog.last_error,
+                "mode": self.operation_mode,
+                "message": "RealMan SDK rejected the jog step",
+            }
+
+        current = self._robot.get_current_joint()
+        if current:
+            self.current_joints = [float(value) for value in current[: len(self.current_joints)]]
+        active = any(direction != "hold" for direction in command["directions"])
+        self.system_state = "manual_jogging" if active else "idle"
+        with self._lock:
+            self.last_manual_motion = {**command, "block": False}
+
+        return {
+            "accepted": True,
+            "code": "ok",
+            "mode": self.operation_mode,
+            "directions": command["directions"],
+            "speed_percent": command["speed_percent"],
+            "current_joints": list(self.current_joints),
+        }
+
+    def sample_can(self, action: Any, timeout_ms: Any = None) -> Dict[str, Any]:
+        """Execute one sample-can action and answer after its pulse finishes."""
+        if self.system_state == "emergency_stop":
+            return {"accepted": False, "code": "emergency_stop", "message": "reset the system first"}
+        if self.system_state == "fault" or "robot_arm" in self._device_errors:
+            return {"accepted": False, "code": "robot_fault", "message": "system is in fault state"}
+
+        command, error = validate_sample_can_action(action)
+        if error:
+            return error
+        if not self._ensure_sample_can():
+            return {
+                "accepted": False,
+                "code": "device_not_connected",
+                "message": self._device_errors.get("sample_can", "sample-can actuator is not connected"),
+            }
+        if self._sample_can.busy:
+            return {"accepted": False, "code": "can_busy", "message": "previous sample-can action is still running"}
+
+        try:
+            ok = self._sample_can.execute(command["action"])
+        except SampleCanBusyError as exc:
+            return {"accepted": False, "code": "can_busy", "message": str(exc)}
+        except SampleCanDeviceError as exc:
+            return {"accepted": False, "code": "device_not_connected", "message": str(exc)}
+        except Exception as exc:
+            return {"accepted": False, "code": "motion_failed", "message": str(exc)}
+        if not ok:
+            return {"accepted": False, "code": "motion_failed", "message": "sample-can actuator rejected the action"}
+
+        return {
+            "accepted": True,
+            "code": "ok",
+            "robot_result": "completed",
+            "action": command["action"],
+            "timeout_ms": timeout_ms,
+        }
+
+    def stop_manual_jog(self) -> None:
+        if self._jog is not None:
+            self._jog.stop()
+        if self.system_state == "manual_jogging":
+            self.system_state = "idle"
+
+    def _stop_gripper_motion(self) -> None:
+        if self._gripper_connected and self._gripper is not None:
+            try:
+                self._gripper.stop()
+            except Exception:
+                pass
+
     def wait_manual_motion(self, timeout_s: float = 30.0) -> Dict[str, Any]:
         """Wait for a non-blocking RealMan movej to reach its target.
 
@@ -458,22 +616,35 @@ class HardwareRecognitionRuntime:
         if command == "set_mode":
             return self.set_mode(parameters.get("mode"))
         if command == "initialize":
+            self.stop_manual_jog()
             result = self.initialize()
             required_ok = all(
                 result[key] for key in ("robot_ok", "gripper_ok", "camera_ok", "detector_ok")
             )
-            self.system_state = "idle" if required_ok else "fault"
+            # Manual jog only needs the arm.  Missing optional devices
+            # (camera/gripper) keep the system usable for manual control
+            # instead of blocking it with a fault state.
+            self.system_state = "fault" if not result["robot_ok"] else "idle"
             return {
-                "accepted": required_ok,
+                "accepted": result["robot_ok"],
                 "command": command,
                 "status": self.system_state,
                 "mode": self.operation_mode,
-                "code": "ok" if required_ok else "init_failed",
-                "message": "hardware initialized" if required_ok else "hardware init incomplete",
+                "code": "ok" if required_ok else "init_incomplete" if result["robot_ok"] else "init_failed",
+                "message": (
+                    "hardware initialized"
+                    if required_ok
+                    else "hardware init incomplete; manual jog available" if result["robot_ok"]
+                    else "robot arm connect failed"
+                ),
                 "devices": result,
                 "parameters": parameters,
             }
         if command == "emergency_stop":
+            self.stop_manual_jog()
+            if self._sample_can is not None:
+                self._sample_can.stop()
+            self._stop_gripper_motion()
             self.system_state = "emergency_stop"
             self.current_task_id = None
             if self._robot_connected:
@@ -494,13 +665,18 @@ class HardwareRecognitionRuntime:
                 }
             self.system_state = "running"
         elif command == "stop":
+            self.stop_manual_jog()
+            self._stop_gripper_motion()
             self.system_state = "idle"
             self.current_task_id = None
         elif command == "pause":
+            self.stop_manual_jog()
+            self._stop_gripper_motion()
             self.system_state = "paused"
         elif command == "resume":
             self.system_state = "running"
         elif command == "reset":
+            self.stop_manual_jog()
             self.system_state = "idle"
             self.current_task_id = None
         else:
@@ -524,6 +700,35 @@ class HardwareRecognitionRuntime:
             "message": "command accepted",
             "parameters": parameters,
         }
+
+    def shutdown(self) -> None:
+        """Release all hardware resources; safe to call more than once."""
+        self.stop_manual_jog()
+        if self._sample_can is not None:
+            try:
+                self._sample_can.stop()
+                self._sample_can.disconnect()
+            except Exception:
+                pass
+            self._sample_can_connected = False
+        if self._gripper is not None:
+            try:
+                self._gripper.disconnect()
+            except Exception:
+                pass
+            self._gripper_connected = False
+        if self._robot_connected and self._robot is not None:
+            try:
+                self._robot.disconnect()
+            except Exception:
+                pass
+            self._robot_connected = False
+        if self._camera is not None:
+            try:
+                self._camera.stop()
+            except Exception:
+                pass
+        self.system_state = "offline"
 
     # ------------------------------------------------------------------
     # config and light interfaces
@@ -625,6 +830,16 @@ class HardwareRecognitionRuntime:
                     "online": self._gripper_connected,
                     "state": "ready" if self._gripper_connected else "offline",
                     "fault": "gripper" in self._device_errors,
+                    "feedback": (
+                        self._gripper.get_feedback()
+                        if self._gripper_connected and self._gripper is not None and hasattr(self._gripper, "get_feedback")
+                        else None
+                    ),
+                },
+                "sample_can": {
+                    "online": self._sample_can_connected,
+                    "state": "ready" if self._sample_can_connected else "offline",
+                    "fault": "sample_can" in self._device_errors,
                 },
             },
             "algorithms": {

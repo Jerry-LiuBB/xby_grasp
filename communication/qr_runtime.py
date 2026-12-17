@@ -4,9 +4,12 @@ import math
 import threading
 import time
 
+import numpy as np
+
 from communication.hardware_runtime import HardwareRecognitionRuntime
-from utils.qr_grasp import DEFAULT_QR_CONFIG, camera_marker_in_base, load_config, plan_grasp, read_robot_pose, validate_motion_config
-from utils.rigid_transform import pose_difference, pose_to_transform
+from utils.qr_grasp import (DEFAULT_QR_CONFIG, camera_marker_in_base, load_config, plan_grasp,
+                            read_robot_pose, sdk_pose_from_tcp, validate_motion_config)
+from utils.rigid_transform import inverse, pose_difference, pose_to_transform
 from vision.qr_pose import QRPoseDetector
 
 
@@ -15,7 +18,8 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
 
     def __init__(self, config_path=None, qr_config=None, **kwargs):
         super().__init__(**kwargs)
-        self.qr_config = copy.deepcopy(qr_config) if qr_config is not None else load_config(config_path or DEFAULT_QR_CONFIG)
+        self.qr_config_path = config_path if config_path is not None else DEFAULT_QR_CONFIG
+        self.qr_config = copy.deepcopy(qr_config) if qr_config is not None else load_config(self.qr_config_path)
         self._detector = QRPoseDetector(self.qr_config["cans"], self.qr_config.get("detector"))
         self._camera_ready = False
         self._task_lock = threading.Lock()
@@ -25,7 +29,9 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
     def _ensure_camera(self):
         if self._camera is None:
             from camera.realsense_camera import RealSenseCamera
-            self._camera = RealSenseCamera(color_size=(1280, 720))
+            camera_config = self.qr_config.get("camera", {}) if isinstance(self.qr_config, dict) else {}
+            color_size = tuple(camera_config.get("color_size", (1280, 720)))
+            self._camera = RealSenseCamera(color_size=color_size)
         return True
 
     def initialize(self):
@@ -59,7 +65,7 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
             gripper_ok = False
             errors["gripper"] = str(exc)
         if not gripper_ok:
-            errors.setdefault("gripper", self._device_errors.get("gripper", "gateway not configured"))
+            errors.setdefault("gripper", self._device_errors.get("gripper", "gripper CAN not configured"))
         for device in ("robot_arm", "depth_camera", "gripper"):
             self._device_errors.pop(device, None)
         self._device_errors.update(errors)
@@ -101,6 +107,14 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
                 self._abort_reason = None
             return {"accepted": accepted, "command": command, "code": "ok" if accepted else "init_failed", "devices": result}
         if command in ("emergency_stop", "stop", "pause"):
+            self.stop_manual_jog()
+            if getattr(self, "_sample_can", None) is not None:
+                self._sample_can.stop()
+            if self._gripper_connected and self._gripper is not None:
+                try:
+                    self._gripper.stop()
+                except Exception:
+                    pass
             stopped = self._interrupt("emergency_stop" if command == "emergency_stop" else "task_cancelled")
             self.system_state = "emergency_stop" if command == "emergency_stop" else "idle"
             if not stopped:
@@ -136,9 +150,23 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
     def manual_joint_move(self, *args, **kwargs):
         if self.current_task_id:
             return {"accepted": False, "code": "task_busy"}
-        if self._cancel.is_set() or self.system_state not in ("idle", "running"):
+        if self._cancel.is_set() or self.system_state not in ("idle", "running", "manual_jogging"):
             return {"accepted": False, "code": "initialize_required" if self.system_state == "fault" else "reset_required"}
         return super().manual_joint_move(*args, **kwargs)
+
+    def manual_jog(self, *args, **kwargs):
+        if self.current_task_id:
+            return {"accepted": False, "code": "task_busy"}
+        if self._cancel.is_set() or self.system_state not in (
+            "idle", "running", "manual_jogging", "manual_moving"
+        ):
+            return {"accepted": False, "code": "initialize_required" if self.system_state == "fault" else "reset_required"}
+        return super().manual_jog(*args, **kwargs)
+
+    def sample_can(self, *args, **kwargs):
+        if self.current_task_id:
+            return {"accepted": False, "code": "can_busy", "message": "a grasp task is active"}
+        return super().sample_can(*args, **kwargs)
 
     def _observe(self, payload, started, deadline_ms, stable=False):
         motion = self.qr_config["motion"]
@@ -146,7 +174,12 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
         count = motion["stable_frame_count"] if stable else 1
         previous = None
         result = None
-        for _ in range(count):
+        valid = 0
+        attempts = 0
+        max_attempts = max(30, count * 10)
+        last_error = None
+        while valid < count and attempts < max_attempts:
+            attempts += 1
             self._guard(started, deadline_ms)
             before = read_robot_pose(self._robot, self.qr_config)
             # Discard buffered frames after motion; all retained observations
@@ -161,26 +194,50 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
                 raise ValueError("camera_error")
             if color.shape[1] != calibration["width"] or color.shape[0] != calibration["height"] or depth.shape != color.shape[:2]:
                 raise ValueError("camera_calibration_resolution_mismatch")
+            base_rotation = None
+            if self.qr_config.get("T_flange_camera") is not None:
+                robot_frame = pose_to_transform(before)
+                if self.qr_config["robot_pose_frame"] == "tcp":
+                    robot_frame = robot_frame @ inverse(self.qr_config.get("T_flange_tcp"))
+                base_rotation = (robot_frame @ np.asarray(self.qr_config["T_flange_camera"], float))[:3, :3]
             detections = self._detector.detect(color, calibration["camera_matrix"],
                                                calibration["distortion_coefficients"], depth,
                                                self._camera.get_depth_scale(),
-                                               distortion_model=calibration.get("distortion_model"))
-            result = self._detector.select(detections, payload)
+                                               distortion_model=calibration.get("distortion_model"),
+                                               base_rotation=base_rotation)
+            try:
+                candidate = self._detector.select(detections, payload)
+            except ValueError as exc:
+                if str(exc) == "qr_target_ambiguous":
+                    raise
+                # Single-frame ambiguity/quality failures are common for small
+                # QR codes; try another frame while the robot is stationary.
+                last_error = exc
+                continue
             # Pin one payload for the entire task, including later frames.
-            payload = result["payload"]
-            result = dict(result, robot_pose=after)
-            base_marker = camera_marker_in_base(self.qr_config, after, result["T_camera_marker"]) if stable else None
-            if previous is not None:
+            payload = candidate["payload"]
+            candidate = dict(candidate, robot_pose=after)
+            base_marker = camera_marker_in_base(self.qr_config, after, candidate["T_camera_marker"]) if stable else None
+            if stable and previous is not None:
                 delta, angle = pose_difference(previous, base_marker)
                 if delta > motion["max_stability_translation_m"] or angle > motion["max_stability_rotation_deg"]:
-                    raise ValueError("qr_pose_unstable")
+                    last_error = ValueError("qr_pose_unstable")
+                    previous = None
+                    valid = 0
+                    result = None
+                    continue
             previous = base_marker
+            valid += 1
+            result = candidate
+        if result is None or valid < count:
+            raise last_error or ValueError("qr_target_not_found")
         return result
 
     def _move(self, pose, speed, started, deadline_ms):
         self._guard(started, deadline_ms)
+        target = sdk_pose_from_tcp(self.qr_config, pose)
         before = self._robot.get_current_pose()
-        distance, angle = pose_difference(pose_to_transform(before), pose_to_transform(pose))
+        distance, angle = pose_difference(pose_to_transform(before), pose_to_transform(target))
         motion = self.qr_config["motion"]
         if angle > motion["max_tcp_rotation_deg"]:
             raise ValueError("qr_motion_rotation_too_large")
@@ -236,6 +293,15 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
             return self._task_failed(task_id, task_type, started, "task_busy", "Another QR task is active")
         timer = None
         try:
+            # A previous task's watchdog timeout leaves the cancellation event
+            # set, and by then the SDK-side watchdog has already drained
+            # (timer.join() waited for it).  Clear that stale timeout here so
+            # one slow task cannot poison every later task; external stops
+            # (emergency_stop / task_cancelled) still require an explicit
+            # reset through control("reset").
+            if self._cancel.is_set() and self._abort_reason == "task_timeout":
+                self._cancel.clear()
+                self._abort_reason = None
             self._guard()
             if not self._camera_ready or not self._robot_connected:
                 raise ValueError("not_initialized")
