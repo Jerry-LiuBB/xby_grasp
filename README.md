@@ -1,17 +1,20 @@
 # 机械臂视觉抓取工程
 
-使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，二维码贴在罐体右侧支架外平面；系统通过标定的“二维码 → 夹爪 TCP”变换，把夹爪两端夹持板/销送入左右支架凹槽完成抓取。相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
+使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，二维码贴在罐体右侧支架外平面；相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
 
-二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。真实标定数据尚未配置，默认禁止自动抓取。
+MQTT 后端服务交付以 [交付文档_MQTT后端服务_v1.0.md](docs/交付文档_MQTT后端服务_v1.0.md) 为准，本文档与其冲突之处以交付文档为准。
 
-完整步骤、尺寸测量、分罐型示教和 MQTT 接入见 [二维码抓取使用说明](docs/qr_grasp.md)。当前抓取规划把抓取中心固定在二维码 X 轴负方向 50 mm，夹爪沿二维码 Z 轴逼近，并在运动前后限制第二关节绝对角度不超过 95°。该路径使用 `pip install -r requirements-qr.txt`，不依赖 Detectron2 或模型训练。原模型识别和训练仍可通过 `--vision model` 使用。
+二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。仓库中的 `config/qr_grasp.example.json` 是没有实测标定的模板，现场必须先生成 `config/qr_grasp.local.json` 并完成手眼标定后，才能正常识别和抓取。
+
+MQTT 二维码识别/抓取使用与 [scripts/grasp_preview_app.py](scripts/grasp_preview_app.py) 相同的操作员验证管线：多帧识别取中值后，按操作员给定固定几何（罐心在二维码 X 轴 -50 mm、法兰距罐心 172 mm，夹爪沿二维码 Z 轴逼近）计算抓取位姿；逆解采用多 seed 选择，关节小步走到悬停后以 10 mm 直线进入；预检 J2 ≤ 99.5°，执行过程 J2 不超过 100°。标定、示教和验证步骤见 [二维码抓取使用说明](docs/qr_grasp.md)。该路径使用 `pip install -r requirements-qr.txt`，不依赖 Detectron2 或模型训练；原模型识别和训练仍可通过 `--vision model` 使用。
 
 ## 项目概述
 
 本工程实现以下功能：
 - 使用 RealSense D435 相机采集彩色图像和深度图像
-- 普通二维码识别、位姿估计、末端手眼变换和双罐型独立抓取标定
-- 抓取前再次定位，以及取消、超时停止和 MQTT 重复任务处理
+- 普通二维码识别、位姿估计、末端手眼变换和双罐型识别
+- 多帧识别取中值、离散度校验、抓取过程停止/取消处理和 MQTT 重复任务保护
+- MQTT 自动/手动模式切换、手动关节运动与摇杆点动、状态/心跳/报警、参数配置和样本罐控制
 - 使用 Detectron2 Mask R-CNN 模型进行物体检测和实例分割
 - 支持自定义数据集训练专属检测模型
 - 通过深度信息计算物体的三维坐标
@@ -31,10 +34,10 @@
 ## 软件环境
 
 ### 操作系统
-- Windows 10/11 或 Ubuntu 18.04+
+- Windows 10/11 或 Ubuntu 22.04（Jetson 平台按项目技术协议部署）
 
 ### Python 版本
-- 二维码路径：Python 3.9 ~ 3.12（本机已用 3.12 离线验证）；原训练环境建议 Python 3.9 ~ 3.11。
+- 二维码路径：Python 3.9 及以上；原训练环境建议 Python 3.9 ~ 3.11。
 
 ### 原模型完整环境依赖库
 
@@ -152,7 +155,7 @@ pip install pyrealsense2
 #### 机器人配置
 ```python
 ROBOT_CONFIG = {
-    "host": "192.168.1.10",      # 机械臂控制器IP地址
+    "host": "192.168.1.18",      # 机械臂控制器IP地址
     "port": 8080,                 # 通信端口
     "timeout": 10,                # 通信超时时间（秒）
     "sdk_timeout_ms": 10000,       # SDK接口超时时间（毫秒）
@@ -183,22 +186,27 @@ CAMERA_CONFIG = {
 }
 ```
 
+二维码管线的相机分辨率取自 `config/qr_grasp.local.json` 的 `camera.color_size`（未配置时默认 1280×720）；上述 `CAMERA_CONFIG` 主要用于 `--vision model` 模型管线。
+
 #### 夹爪配置
 ```python
 GRIPPER_CONFIG = {
-    "open_speed_rpm": 30,       # 正转张开
-    "close_speed_rpm": -30,     # 反转闭合
-    "open_duration_s": 1.5,     # 张开行程时间
-    "close_duration_s": 1.5,    # 闭合行程时间
+    "open_speed_rpm": -10,      # 反转张开
+    "close_speed_rpm": 10,      # 正转闭合
+    "open_duration_s": 1.0,     # 张开行程时间
+    "close_duration_s": 1.0,    # 闭合行程时间
 }
 
 GRIPPER_CAN_CONFIG = {
-    "enabled": False,           # 实机使用前改为 True
-    "interface": "pcan",        # python-can 接口：pcan/socketcan/vector...
-    "channel": "PCAN_USBBUS1",  # 对应接口通道
+    "enabled": True,            # 不使用夹爪时改为 False
+    "interface": "zlgcan",      # USBCANFD-200U 使用 zlgcan；其他适配器按 python-can 接口填写
+    "channel": 0,               # 对应接口通道
+    "device_type": 41,          # ZCAN_USBCANFD_200U
+    "device_index": 0,
     "bitrate": 1000000,         # 仲裁域 1 Mbps
     "fd": True,                 # 数据域 5 Mbps，需 CAN FD
     "data_bitrate": 5000000,
+    "resistance": 1,            # 120R 终端电阻
     "command_id": 0x001,
     "ack_id": 0x101,
     "speed_id": 0x301,
@@ -210,7 +218,7 @@ GRIPPER_CAN_CONFIG = {
 }
 ```
 
-夹爪通过 CAN 速度模式控制：初始化依次发送 `0x001 02 49 00` 和 `0x001 02 30 02`，收到对应 `0x101` 应答后，以 20 ms 周期向 `0x301` 写入 int32 小端速度（10 RPM = `88 13 00 00`）。协议没有位置/限位反馈，开合按配置的转速和时长执行，结束后写 0 RPM。首次调试请降低转速和时长。采样罐 `sample_can` 接口的 CAN 帧尚未提供，需在 `SAMPLE_CAN_CONFIG` 中补充 `can_id/high_data/low_data`。
+夹爪通过 CAN 速度模式控制：初始化依次发送 `0x001 02 49 00` 和 `0x001 02 30 02`，收到对应 `0x101` 应答后，以 20 ms 周期向 `0x301` 写入 int32 小端速度（10 RPM = `88 13 00 00`）。协议没有位置/限位反馈，开合按配置的转速和时长执行，结束后写 0 RPM。首次调试请降低转速和时长。采样罐 `sample_can` 接口通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`，默认 24 V 打开、0 V 关闭），动作类型和脉宽见 `SAMPLE_CAN_CONFIG`；未连接机械臂时返回 `device_not_connected`。
 
 #### 手眼标定配置
 ```python
@@ -227,6 +235,22 @@ CALIBRATION_CONFIG = {
         [0.0, 0.0, 1.0],
     ],
     "distortion_coefficients": [0.0, 0.0, 0.0, 0.0, 0.0],
+}
+```
+
+#### MQTT 配置
+```python
+MQTT_CONFIG = {
+    "host": "127.0.0.1",         # Broker 地址（可用 --host 覆盖）
+    "port": 1883,                # Broker 端口（可用 --port 覆盖）
+    "module_id": "trm-001",      # 模块编号（可用 --module-id 覆盖）
+    "client_id": None,           # 默认 target-recognition-{module_id}
+    "topic_base": "xby/target_recognition/v1",
+    "username": None,            # Broker 启用认证时在此填写
+    "password": None,
+    "keepalive_s": 30,
+    "clean_session": True,
+    "heartbeat_interval_s": 2,
 }
 ```
 
@@ -287,23 +311,39 @@ python main.py
 
 ### 2.1 运行 MQTT 通信服务
 
-联调前先启动 MQTT Broker，例如本机 `127.0.0.1:1883`。目标识别模块侧启动：
+联调或生产前先启动 MQTT Broker（本服务不启动 Broker），例如本机 `127.0.0.1:1883`。
 
-```bash
-python scripts/run_mqtt_service.py --host 127.0.0.1 --port 1883 --module-id trm-001
+正式启动（生产环境，必须显式选择 `hardware` 和现场 QR 标定文件）：
+
+```powershell
+python scripts/run_mqtt_service.py ^
+  --runtime hardware --vision qr ^
+  --qr-config config/qr_grasp.local.json ^
+  --host 127.0.0.1 --port 1883 --module-id trm-001
+```
+
+`--runtime` 默认为 `mock`，`--qr-config` 默认指向没有标定的示例文件；不加参数直接运行不会连接真实设备，也无法直接抓取。
+
+无硬件联调与内部测试台（`mqtt_test_app.py` 仅用于内部联调，不是客户生产入口）：
+
+```powershell
+python scripts/run_mqtt_service.py --runtime mock
+python scripts/mqtt_test_app.py --hardware
+python scripts/mqtt_test_app.py --broker-host 127.0.0.1
 ```
 
 前端侧可用示例脚本发送初始化、识别或抓取任务：
 
-```bash
+```powershell
 python examples/mqtt_frontend_demo.py --task initialize
+python examples/mqtt_frontend_demo.py --task set_auto
 python examples/mqtt_frontend_demo.py --task recognize --target-id CAN_A
 python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 ```
 
 模式切换与手动关节控制（V0.3 新增）：
 
-```bash
+```powershell
 # 切换到手动模式，然后低速逐关节运动（速度百分比可用 --speed 调整）
 python examples/mqtt_frontend_demo.py --task set_manual
 python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
@@ -314,7 +354,7 @@ python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50
 python examples/mqtt_frontend_demo.py --task manual_jog --directions increase hold hold hold hold hold --speed 10
 python examples/mqtt_frontend_demo.py --task manual_jog --directions hold hold hold hold hold hold
 
-# 20261203 新增：采样罐动作（需先配置 SAMPLE_CAN_CONFIG 的 CAN 帧）
+# 20261203 新增：采样罐动作（通过机械臂工具端 24 V 脉冲实现，见 SAMPLE_CAN_CONFIG）
 python examples/mqtt_frontend_demo.py --task sample_can --action motor1_extend
 
 # 切回自动模式后才能下发识别和抓取任务
@@ -322,26 +362,24 @@ python examples/mqtt_frontend_demo.py --task set_auto
 python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 ```
 
-联调阶段建议先用 mock 运行时（默认），走通消息回路后再连接真实机械臂：
+说明：
 
-```bash
-python scripts/run_mqtt_service.py --runtime mock      # 无硬件联调
-python scripts/run_mqtt_service.py --runtime hardware --vision qr --qr-config config/qr_grasp.local.json
-```
-
-原有 `hole_recognize`、`hole_grasp` 示例与模型流程需用 `--runtime hardware --vision model`。二维码运动参数来自本地 QR 配置，标定完成且显式启用运动后才允许抓取。
-
-接口定义见 [MQTT接口通信协议（20261203新增）](docs/MQTT接口通信协议（20261203新增）.pdf)。
-
-标定完成后，可先不启动 MQTT，直接用一次性脚本验证完整视觉抓取：
-
-```bash
-本机相机/SDK 依赖在 `.pydeps_cam`，用启动器运行：
+- MQTT 二维码 `recognize` / `grasp` 与 `scripts/grasp_preview_app.py` 行为一致（`QRPreviewRuntime`）；抓取成功后若 CAN 夹爪已连接会执行闭爪。
+- 抓取几何、速度和 J2 限位常量位于 `scripts/grasp_preview_app.py` 顶部，修改后需重启服务；MQTT 请求中的 `grasp` 参数不覆盖二维码管线参数。
+- 二维码抓取不要求本地配置里的 `motion.enabled`，但需要完整的现场标定 `config/qr_grasp.local.json`（`T_flange_camera`、`T_flange_tcp`、二维码尺寸等）。
+- 原模型孔位流程（`hole_recognize`、`hole_grasp`）需使用 `--runtime hardware --vision model`，不是本次二维码交付的主路径。
+- 标定完成后，可先不启动 MQTT，直接用一次性脚本验证完整视觉抓取：
 
 ```powershell
-& 'C:\Users\lamont\Pictures\python-runtime\python.exe' -B scripts\run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A --recognize-only
-& 'C:\Users\lamont\Pictures\python-runtime\python.exe' -B scripts\run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A
+python scripts/run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A --recognize-only
+python scripts/run_grasp_once_camera.py --qr-config config\qr_grasp.local.json --target-id CAN_A
 ```
+
+接口与交付细节见：
+
+- [交付文档_MQTT后端服务_v1.0.md](docs/交付文档_MQTT后端服务_v1.0.md)
+- [MQTT接口通信协议_V0.3.md](../docs/MQTT接口通信协议_V0.3.md)
+- [MQTT接口通信协议（20261203新增）.pdf](docs/MQTT接口通信协议（20261203新增）.pdf)
 
 ### 3. 原模型模式操作流程（--vision model）
 
@@ -545,25 +583,56 @@ DETECTRON2_CONFIG = {
 ```
 lora_grasp/
 ├── config/
-│   └── config.py              # 配置文件
+│   ├── config.py              # 设备与运行配置
+│   ├── qr_grasp.example.json  # 二维码标定配置模板
+│   └── qr_grasp.local.json    # 现场标定配置（本地生成，不提交 Git）
+├── communication/
+│   ├── mqtt_service.py        # MQTT 后端服务主流程
+│   ├── protocol.py            # Topic 定义与消息封装
+│   ├── qr_runtime.py          # 二维码识别抓取运行时（QRPreviewRuntime）
+│   ├── hardware_runtime.py    # 通用硬件运行时（手动运动/点动/采样罐/状态）
+│   ├── mock_runtime.py        # 无硬件 Mock 运行时
+│   ├── manual_motion.py       # 模式切换与手动运动校验
+│   ├── module_config.py       # 运行期参数配置
+│   ├── sample_can.py          # 采样罐 24 V 脉冲执行
+│   ├── gripper_can.py         # 夹爪 CAN 速度控制
+│   └── can_gateway.py         # 可选光源 CAN 网关
 ├── camera/
 │   └── realsense_camera.py    # RealSense相机接口
 ├── robot/
 │   └── realman_robot.py       # 机械臂控制接口
 ├── gripper/
-│   └── gripper.py             # 夹爪控制接口
+│   └── gripper.py             # 夹爪高层控制接口
 ├── vision/
 │   ├── object_detection.py    # Detectron2物体检测
-│   └── train.py               # 模型训练脚本
+│   ├── qr_pose.py             # 二维码位姿检测
+│   ├── train.py               # 模型训练脚本
+│   └── train_hole_keypoint.py # 孔位关键点模型训练
+├── scripts/
+│   ├── run_mqtt_service.py    # 正式 MQTT 后端启动入口
+│   ├── grasp_preview_app.py   # 操作员验证的二维码识别抓取管线
+│   ├── mqtt_test_app.py       # 内部网页测试台（非生产入口）
+│   └── auto_grasp.py          # 识别/逆解基础函数
+├── examples/
+│   └── mqtt_frontend_demo.py  # 命令行模拟前端
+├── utils/
+│   ├── coordinate_transform.py # 坐标转换工具
+│   ├── qr_grasp.py            # 二维码配置与几何工具
+│   └── rigid_transform.py     # 刚体变换
 ├── dataset/
 │   └── custom_dataset.py      # 自定义数据集管理
 ├── tools/
 │   └── label_tool.py          # 数据标注工具
-├── utils/
-│   └── coordinate_transform.py # 坐标转换工具
-├── main.py                    # 主程序
-├── requirements.txt           # 依赖列表
-└── README.md                  # 部署文档
+├── docs/
+│   ├── 交付文档_MQTT后端服务_v1.0.md
+│   ├── qr_grasp.md
+│   ├── MQTT接口通信协议_V0.3.md
+│   └── MQTT接口通信协议（20261203新增）.pdf
+├── tests/                     # 单元测试
+├── main.py                    # 二维码/模型抓取入口
+├── requirements.txt           # 原模型完整依赖
+├── requirements-qr.txt        # 二维码及 MQTT 最低依赖
+└── README.md                  # 工程说明（交付以 docs/交付文档为准）
 ```
 
 ### 各模块功能
@@ -692,6 +761,10 @@ CAN 帧、握手和反馈解析见 `communication/gripper_can.py`。`set_angle`/
 
 ## 标定方法
 
+二维码交付路径的手眼标定、二维码尺寸测量和抓取验证按 [docs/qr_grasp.md](docs/qr_grasp.md) 执行，结果写入 `config/qr_grasp.local.json`；抓取几何与速度常量位于 `scripts/grasp_preview_app.py`。
+
+原模型路径（`--vision model`）使用 `CALIBRATION_CONFIG`：
+
 ### 手眼标定步骤
 
 1. 打印标定板（如 8x6 棋盘格）
@@ -708,6 +781,9 @@ CAN 帧、握手和反馈解析见 `communication/gripper_can.py`。`set_angle`/
 4. 计算变换矩阵
 
 ## 故障排除
+
+MQTT/二维码服务的完整故障排查（Broker 连接、`initialize` 失败、`mode_mismatch`、`gripper_result=not_closed` 等）见 [交付文档_MQTT后端服务_v1.0.md](docs/交付文档_MQTT后端服务_v1.0.md) 第 10 节。
+
 
 ### 相机连接问题
 
@@ -796,13 +872,17 @@ CAN 帧、握手和反馈解析见 `communication/gripper_can.py`。`set_angle`/
 
 ## 注意事项
 
-1. **安全第一**：运行前确保工作空间内无人和障碍物
-2. **速度控制**：首次运行建议使用较低速度（20-30%）
-3. **标定准确性**：手眼标定结果直接影响抓取精度
-4. **环境光照**：保持稳定的光照条件
-5. **网络稳定性**：确保与机械臂的网络连接稳定
-6. **数据质量**：训练数据的质量直接影响模型检测精度
-7. **标注规范**：标注时尽量准确，确保 bounding box 完整包围物体
+1. **安全第一**：运行前确保工作空间内无人和障碍物；急停在任意模式下立即生效，急停或故障状态下禁止任何运动，需 `reset` 或重新 `initialize`
+2. **正式启动参数**：生产环境必须使用 `--runtime hardware --vision qr --qr-config config/qr_grasp.local.json`
+3. **单实例占用**：同一时间只运行一个占用 D435 相机的程序（`main.py`、预览脚本与 MQTT 服务不要并行）
+4. **模式约束**：识别/抓取仅 `auto` 模式接受，手动关节与点动仅 `manual` 模式接受
+5. **速度控制**：首次运行建议使用较低速度（手动速度上限默认 30%，抓取速度由 `grasp_preview_app.py` 常量固定为 8% / 6%）
+6. **标定准确性**：手眼标定结果直接影响抓取精度
+7. **环境光照**：保持稳定的光照条件
+8. **网络稳定性**：确保与机械臂的网络连接稳定
+9. **数据质量**：训练数据的质量直接影响模型检测精度
+10. **标注规范**：标注时尽量准确，确保 bounding box 完整包围物体
+11. **本地缓存**：`dataset/qr_observations/` 需可写；移动工位或更换罐子后需清理/重采缓存
 
 ## 技术支持
 
