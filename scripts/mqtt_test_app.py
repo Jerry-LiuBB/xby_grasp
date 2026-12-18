@@ -29,78 +29,6 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from communication.protocol import MqttEnvelope  # noqa: E402
 
 
-class ScriptQrRuntime:
-    """QR runtime whose recognize/grasp tasks run the grasp_preview_app
-    pipeline (operator-verified geometry, IK seeds, joint-walk and line-move
-    motion) instead of plan_grasp — identical behaviour to running
-    ``scripts/grasp_preview_app.py`` directly.
-
-    Implemented as a mixin over QRRecognitionRuntime.
-    """
-
-    def _run_script_task(self, request, do_grasp):
-        import time as _time
-
-        started = _time.monotonic()
-        task_id = request.get("task_id", f"qr-{_time.time_ns()}")
-        task_type = request.get("task_type", "grasp" if do_grasp else "recognize")
-        if not self._task_lock.acquire(blocking=False):
-            return self._task_failed(task_id, task_type, started, "task_busy", "Another QR task is active")
-        lines = []
-        try:
-            self._guard()
-            if not self._camera_ready or not self._robot_connected:
-                raise ValueError("not_initialized")
-            # The grasp_preview_app pipeline itself needs no gripper; closing
-            # is a post-reach step that degrades gracefully when the gripper
-            # CAN bus is not configured.
-            do_grasp = do_grasp and request.get("task_type") != "recognize"
-            self.current_task_id = task_id
-            self.system_state = "running"
-
-            import grasp_preview_app as gp
-
-            ok = bool(gp.run_once(self, self._robot, self.qr_config, do_grasp, lines.append))
-            closed = False
-            if do_grasp and ok:
-                if self._gripper_connected:
-                    try:
-                        closed = bool(self._gripper.close())
-                    except Exception:
-                        closed = False
-                else:
-                    lines.append("gripper not connected; skip close")
-            if not ok:
-                detail = "; ".join(lines[-3:]) if lines else "pipeline aborted"
-                return self._task_failed(task_id, task_type, started, "qr_task_failed", detail)
-            return {
-                "task_id": task_id,
-                "task_type": task_type,
-                "status": "completed",
-                "success": True,
-                "duration_ms": int((_time.monotonic() - started) * 1000),
-                "failure_reason": None,
-                "recognition_result": {"detected": True, "pipeline": "grasp_preview_app"},
-                "grasp_result": {
-                    "robot_result": "completed",
-                    "gripper_result": "closed" if closed else "not_closed",
-                },
-            }
-        except Exception as exc:
-            reason = str(exc)
-            if do_grasp and self.current_task_id:
-                try:
-                    self._interrupt(reason)
-                except Exception:
-                    pass
-            return self._task_failed(task_id, task_type, started, reason, reason)
-        finally:
-            self.current_task_id = None
-            if self.system_state == "running":
-                self.system_state = "idle"
-            self._task_lock.release()
-
-
 class MqttLog:
     """Ring buffer + SSE fan-out of all simulated MQTT traffic."""
 
@@ -200,28 +128,19 @@ class MqttTestHarness:
 
         if hardware:
             if vision == "qr":
-                from communication.qr_runtime import QRRecognitionRuntime
-
-                # 与 grasp_preview_app.py 完全一致：本地标定配置 + 调优参数。
+                # QRPreviewRuntime 与 run_mqtt_service --vision qr 使用同一
+                # grasp_preview_app 管线（本地标定配置 + 调优参数）。
                 # 默认 qr_grasp.example.json 没有真实标定，识别必然失败。
+                from communication.qr_runtime import QRPreviewRuntime
+
                 qr_path = qr_config_path or os.path.join(ROOT, "config", "qr_grasp.local.json")
                 qr_config = None
                 if os.path.exists(qr_path):
                     from utils.qr_grasp import load_config
 
                     qr_config = load_config(qr_path)
-                    try:
-                        import auto_grasp as ag
-
-                        ag.apply_tuning(qr_config)
-                        ag.RECOGNIZE_TIMEOUT_MS = max(int(ag.RECOGNIZE_TIMEOUT_MS), 30000)
-                    except ImportError:
-                        pass
-                runtime = QRRecognitionRuntime(config_path=qr_path, qr_config=qr_config,
-                                               mode_config=MODE_CONFIG)
-                # recognize/grasp 复用 grasp_preview_app 的验证管线
-                runtime.recognize = lambda request, _r=runtime: ScriptQrRuntime._run_script_task(_r, request, False)
-                runtime.grasp = lambda request, _r=runtime: ScriptQrRuntime._run_script_task(_r, request, True)
+                runtime = QRPreviewRuntime(config_path=qr_path, qr_config=qr_config,
+                                           mode_config=MODE_CONFIG)
             else:
                 from communication.hardware_runtime import HardwareRecognitionRuntime
 

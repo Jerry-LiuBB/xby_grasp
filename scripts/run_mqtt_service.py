@@ -30,9 +30,12 @@ def parse_args() -> argparse.Namespace:
 def build_runtime(args: argparse.Namespace):
     if args.runtime == "hardware":
         if args.vision == "qr":
-            from communication.qr_runtime import QRRecognitionRuntime
+            # Same pipeline as scripts/grasp_preview_app.py: median QR
+            # recognition, operator-verified grasp geometry, seeded IK and
+            # joint-walk / 10 mm line entry.
+            from communication.qr_runtime import QRPreviewRuntime
 
-            return QRRecognitionRuntime(config_path=args.qr_config, mode_config=MODE_CONFIG)
+            return QRPreviewRuntime(config_path=args.qr_config, mode_config=MODE_CONFIG)
         from communication.hardware_runtime import HardwareRecognitionRuntime
 
         return HardwareRecognitionRuntime(mode_config=MODE_CONFIG)

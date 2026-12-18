@@ -1,6 +1,9 @@
 """Eye-in-hand QR runtime; retains existing MQTT recognize/grasp topics."""
 import copy
+import logging
 import math
+import os
+import sys
 import threading
 import time
 
@@ -11,6 +14,14 @@ from utils.qr_grasp import (DEFAULT_QR_CONFIG, camera_marker_in_base, load_confi
                             read_robot_pose, sdk_pose_from_tcp, validate_motion_config)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform
 from vision.qr_pose import QRPoseDetector
+
+LOGGER = logging.getLogger(__name__)
+
+# grasp_preview_app / auto_grasp live in scripts/, which is sys.path[0] only
+# when launched via a script.  Make them importable from any entry point.
+_SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.append(_SCRIPTS_DIR)
 
 
 class QRRecognitionRuntime(HardwareRecognitionRuntime):
@@ -403,3 +414,148 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
                                            "calibrated": can.get("calibrated") is True}
                                  for payload, can in self.qr_config["cans"].items()}
         return status
+
+
+class _PreviewObserver:
+    """Raw QR recognition view handed to grasp_preview_app.
+
+    grasp_preview_app calls ``runtime.recognize(...)`` internally to take
+    frames.  Routing that call through the outer MQTT task entry would recurse
+    into the preview pipeline and hit its task lock, so the preview task uses
+    this observer which only performs single-shot QR observation.
+    """
+
+    def __init__(self, runtime):
+        self._runtime = runtime
+        self._camera = runtime._camera
+
+    def recognize(self, request):
+        return self._runtime._recognize_raw(request)
+
+
+class QRPreviewRuntime(QRRecognitionRuntime):
+    """MQTT QR runtime using the operator-verified grasp_preview_app pipeline.
+
+    recognize/grasp tasks run ``grasp_preview_app.run_once`` exactly as the
+    interactive preview does: multi-frame median QR recognition, the fixed
+    operator-given grasp geometry (solve_target), seeded IK search, joint-walk
+    to hover and 10 mm straight-line entry (line_move).  After a successful
+    grasp the gripper is closed if the CAN gripper is connected.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._apply_preview_tuning()
+
+    def _apply_preview_tuning(self):
+        import auto_grasp as ag
+
+        ag.apply_tuning(self.qr_config)
+        ag.RECOGNIZE_TIMEOUT_MS = max(int(ag.RECOGNIZE_TIMEOUT_MS), 30000)
+
+    def _recognize_raw(self, request):
+        """Single recognition pass without touching task state or the task lock."""
+        started = time.monotonic()
+        task_id = request.get("task_id", f"qr-{time.time_ns()}")
+        task_type = request.get("task_type", "recognize")
+        try:
+            self._guard()
+            if not self._camera_ready or not self._robot_connected:
+                raise ValueError("not_initialized")
+            deadline_ms = self._deadline_ms(request)
+            if deadline_ms is None or not math.isfinite(deadline_ms):
+                raise ValueError("positive_timeout_required")
+            detection = self._observe(request.get("target_id"), started, deadline_ms, stable=False)
+            location = {"coordinate_frame": "camera_color", "pose_source": "qr",
+                        "T_camera_marker": detection["T_camera_marker"], "calibrated": False}
+            if self.qr_config.get("T_flange_camera") is not None and self.qr_config.get("T_flange_tcp") is not None:
+                base_marker = camera_marker_in_base(self.qr_config, detection["robot_pose"],
+                                                    detection["T_camera_marker"])
+                location = {"coordinate_frame": "robot_base", "pose_source": "qr",
+                            "T_base_marker": base_marker.tolist(), "calibrated": True}
+            return {"task_id": task_id, "task_type": task_type, "status": "completed", "success": True,
+                    "duration_ms": int((time.monotonic() - started) * 1000), "failure_reason": None,
+                    "recognition_result": {"detected": True, "target_count": 1, "targets": [detection]},
+                    "location_result": location}
+        except Exception as exc:
+            reason = str(exc)
+            return self._task_failed(task_id, task_type, started, reason, reason)
+
+    def recognize(self, request):
+        return self._run_preview(request, False)
+
+    def grasp(self, request):
+        return self._run_preview(request, True)
+
+    def _run_preview(self, request, do_grasp):
+        import auto_grasp as ag
+        import grasp_preview_app as gp
+
+        started = time.monotonic()
+        task_id = request.get("task_id", f"qr-{time.time_ns()}")
+        task_type = request.get("task_type", "grasp" if do_grasp else "recognize")
+        if not self._task_lock.acquire(blocking=False):
+            return self._task_failed(task_id, task_type, started, "task_busy", "Another QR task is active")
+        lines = []
+
+        def log(message):
+            lines.append(str(message))
+            LOGGER.info("[grasp_preview] %s", message)
+
+        previous_target = ag.TARGET_ID
+        try:
+            self._guard()
+            if not self._camera_ready or not self._robot_connected:
+                raise ValueError("not_initialized")
+            requested_target = request.get("target_id")
+            if requested_target is not None:
+                if requested_target not in self.qr_config["cans"]:
+                    raise ValueError(f"unknown_target_id: {requested_target}")
+                ag.TARGET_ID = requested_target
+            do_grasp = bool(do_grasp and request.get("task_type") != "recognize")
+            self.current_task_id = task_id
+            self.system_state = "running"
+            # grasp_preview_app.annotate() projects onto the snapshot frame using
+            # these cached intrinsics; the interactive app loads them in main().
+            gp.load_calibration(self)
+
+            ok = bool(gp.run_once(_PreviewObserver(self), self._robot, self.qr_config, do_grasp, log))
+            closed = False
+            if do_grasp and ok:
+                if self._gripper_connected:
+                    try:
+                        closed = bool(self._gripper.close())
+                    except Exception:
+                        closed = False
+                else:
+                    log("gripper not connected; skip close")
+            if not ok:
+                detail = "; ".join(lines[-3:]) if lines else "pipeline aborted"
+                return self._task_failed(task_id, task_type, started, "qr_task_failed", detail)
+            return {
+                "task_id": task_id,
+                "task_type": task_type,
+                "status": "completed",
+                "success": True,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "failure_reason": None,
+                "recognition_result": {"detected": True, "pipeline": "grasp_preview_app"},
+                "grasp_result": {
+                    "robot_result": "completed",
+                    "gripper_result": "closed" if closed else "not_closed",
+                },
+            }
+        except Exception as exc:
+            reason = str(exc)
+            if do_grasp and self.current_task_id:
+                try:
+                    self._interrupt(reason)
+                except Exception:
+                    pass
+            return self._task_failed(task_id, task_type, started, reason, reason)
+        finally:
+            ag.TARGET_ID = previous_target
+            self.current_task_id = None
+            if self.system_state == "running":
+                self.system_state = "idle"
+            self._task_lock.release()

@@ -1,0 +1,440 @@
+# 目标识别模块 MQTT 后端服务交付文档
+
+版本：V1.0  
+日期：2026-12-18  
+交付形态：独立后端服务（客户通过 MQTT 接口调用）  
+服务入口：`scripts/run_mqtt_service.py`
+
+---
+
+## 1 交付概述
+
+本服务是“目标识别模块”的后端运行时，作为独立进程部署在设备侧，通过 MQTT Broker 与客户前端软件通信。服务内部完成：
+
+- 二维码目标识别（D435 眼在手上，彩色图 + 对齐深度，PnP 位姿估计）；
+- 抓取位姿计算与机械臂运动规划（使用操作员验证过的 `grasp_preview_app` 管线）；
+- RealMan 机械臂控制、夹爪 CAN 控制、采样罐动作输出；
+- 运行控制、自动/手动模式切换、手动关节运动与摇杆点动、状态/心跳/报警、参数配置与光源控制。
+
+客户前端只需实现 MQTT 客户端，按协议收发 JSON 报文，不需要了解内部相机、算法、机械臂 SDK。
+
+### 1.1 通信拓扑
+
+```text
+客户前端软件 ──MQTT──> MQTT Broker <──MQTT── run_mqtt_service.py（本服务）
+                                                     │
+                                                     ├─ RealMan 机械臂（TCP，默认 192.168.1.18:8080）
+                                                     ├─ Intel RealSense D435（USB，彩色 + 深度）
+                                                     └─ CAN 夹爪（USBCANFD-200U，zlgcan）
+```
+
+### 1.2 重要说明：识别抓取管线已与 grasp_preview_app 统一
+
+交付前检查发现，`run_mqtt_service.py --vision qr` 原先调用的 `QRRecognitionRuntime` 使用的是通用 `plan_grasp + movel` 管线，与 `scripts/grasp_preview_app.py`（操作员验证过的准确抓取管线）**不一致**。本次已修复：
+
+- 新增 `QRPreviewRuntime`（`communication/qr_runtime.py`），其 `recognize` / `grasp` 直接调用 `grasp_preview_app.run_once`；
+- `scripts/run_mqtt_service.py --runtime hardware --vision qr` 改用 `QRPreviewRuntime`；
+- `scripts/mqtt_test_app.py --hardware` 也改用同一 `QRPreviewRuntime`，测试台与生产服务行为一致；
+- 修复了测试台原先把 `recognize` 递归替换导致内部识别固定返回 `task_busy`、只能依赖缓存码位姿的问题。
+
+两条管线的差异对照：
+
+| 项目 | 旧 `QRRecognitionRuntime`（plan_grasp 管线） | 现行 `QRPreviewRuntime`（grasp_preview_app 管线） |
+| --- | --- | --- |
+| 识别 | 稳定帧 + 单帧结果选优 | 多轮×3 帧识别取中值，≥2 帧成功，离散度 >6 mm 拒绝运动 |
+| 几何 | 依赖 `qr_grasp.local.json` 中 `T_center_tcp` 等标定字段 | 操作员给定固定几何：罐心=码 X 轴 -50 mm，法兰距罐心 172 mm，闭合轴修正 -10 mm，高度修正 -4.2 mm |
+| 逆解 | 单次 IK | 多 seed + 折叠构型模板 + 历史成功解缓存，按最小关节移动量选解，J2 ≤ 99.5° 预检 |
+| 运动 | `movel` 分段 | `movej` 关节小步走到悬停（每步 ≤8°，J2≤100°）→ `movej_p` 沿工具轴 10 mm 直线进入（速度 6%，位置误差 ≤6 mm，J2≤100°） |
+| 识别缓存 | 无 | `dataset/qr_observations/qr_tag_cache.json`、`grasp_seed_cache.json` |
+| 夹爪 | 抓取前开爪、到位后闭爪、提升 | 管线本身不动夹爪；MQTT 任务在上位/抓取到位成功后，若 CAN 夹爪已连接则执行闭爪 |
+
+> 结论：客户现场抓取的几何精度与操作员在 `grasp_preview_app.py` 中验证的结果一致。抓取几何和速度常量位于 `scripts/grasp_preview_app.py` 顶部（第 38-70 行附近），修改后需重启服务生效，未经现场验证请勿改动。
+
+---
+
+## 2 交付物清单
+
+交付目录为 `lora_grasp/`，核心内容如下：
+
+| 路径 | 说明 |
+| --- | --- |
+| `scripts/run_mqtt_service.py` | **正式启动入口**，生产环境必须带 `--runtime hardware` |
+| `scripts/mqtt_test_app.py` | 内部联调测试台（网页 + 回环或真实 Broker），**不是客户生产入口** |
+| `examples/mqtt_frontend_demo.py` | 命令行模拟前端，用于收发报文自测 |
+| `communication/mqtt_service.py` | MQTT 服务：订阅 `down/#`，分发、响应、心跳、遗嘱 |
+| `communication/protocol.py` | Topic 定义与统一消息封装（当前 `version = "0.4"`） |
+| `communication/qr_runtime.py` | `QRRecognitionRuntime`（基础）与 `QRPreviewRuntime`（正式 MQTT 二维码运行时） |
+| `communication/hardware_runtime.py` | 通用硬件运行时（相机/机械臂/夹爪/手动运动/点动/采样罐/状态） |
+| `communication/mock_runtime.py` | 无硬件 Mock 运行时（`--runtime mock`） |
+| `communication/manual_motion.py` | 模式切换、手动关节/点动校验 |
+| `communication/module_config.py` | 运行期参数配置存储与校验 |
+| `communication/sample_can.py` | 采样罐动作执行（机械臂工具端 24 V 脉冲） |
+| `communication/gripper_can.py`、`communication/can_gateway.py` | 夹爪 CAN 速度控制、光源网关（可选） |
+| `robot/`、`camera/`、`gripper/`、`vision/`、`utils/` | 设备封装、RealSense 相机、夹爪、二维码位姿检测、标定与几何工具 |
+| `config/config.py` | 全部设备与运行配置 |
+| `config/qr_grasp.example.json` | 二维码标定配置模板（现场需复制为 `config/qr_grasp.local.json` 并填入实测标定） |
+| `scripts/grasp_preview_app.py` | 操作员验证的识别抓取管线（也是抓取几何常量所在处） |
+| `scripts/auto_grasp.py` | 识别/逆解等基础函数 |
+| `docs/MQTT接口通信协议_V0.3.md` | 模式切换、手动关节、配置、光源等基础协议（完整自包含版本） |
+| `docs/MQTT接口通信协议（20261203新增）.pdf` | 摇杆点动（jog）与采样罐（sample_can）接口协议 |
+| `docs/qr_grasp.md` | 二维码打印、手眼标定、抓取示教与验证说明 |
+| `docs/目标识别模块集成开发技术协议V1.0_20261008.docx` | 甲方技术协议 |
+| `requirements-qr.txt` | 二维码运行时最低依赖清单 |
+
+---
+
+## 3 运行环境要求
+
+### 3.1 软件环境
+
+| 项目 | 要求 |
+| --- | --- |
+| 操作系统 | Windows 10/11 或 Ubuntu 22.04（Jetson 平台按项目技术协议部署） |
+| Python | 3.9 及以上（已安装的虚拟环境/编译器均可） |
+| Python 依赖 | `pip install -r requirements-qr.txt`：numpy 1.26.4、opencv-python 4.9.0.80、pyrealsense2>=2.55,<3、zxing-cpp>=2.2,<3、paho-mqtt==1.6.1、python-can>=4.3,<5、Robotic_Arm |
+| CAN 驱动 | USBCANFD-200U 需安装并可用 `zlgcan`（项目 `.pydeps_cam/zlgcan_library` 或系统等价驱动） |
+| MQTT Broker | 外部独立部署（如 Mosquitto / EMQX），默认监听 `127.0.0.1:1883` |
+| 可选 | `.pydeps_cam` 本地依赖目录（若现场 Python 环境依赖安装在该目录，启动时需将其加入搜索路径） |
+
+### 3.2 硬件连接
+
+| 设备 | 连接 | 默认配置位置 |
+| --- | --- | --- |
+| RealMan 机械臂 | 网口，服务主动连接 | `config/config.py` → `ROBOT_CONFIG`：`host=192.168.1.18`、`port=8080` |
+| Intel RealSense D435 | USB 3.0，彩色 + 深度 | 二维码管线使用 `qr_grasp.local.json` 的 `camera.color_size`（默认 1280×720）；模型管线使用 `config.py` 的 `CAMERA_CONFIG`（848×480，彩色 30 fps、深度 90 fps） |
+| CAN 夹爪 | USBCANFD-200U，1 Mbps 仲裁 / 5 Mbps 数据，CAN FD | `config.py` → `GRIPPER_CAN_CONFIG`（`enabled=true`，`interface=zlgcan`，`channel=0`，`device_type=41`） |
+| 采样罐执行机构 | 机械臂工具端 24 V 输出 | `config.py` → `SAMPLE_CAN_CONFIG`（`voltage_type=3`，关断 `0`） |
+| 光源 | 可选（默认未接） | `CAN_GATEWAY_CONFIG` 或注入 `light_device` |
+
+> 注意：同一时间只能有一个进程占用 D435。运行本服务前，必须关闭 `main.py`、`preview_camera.py`、`grasp_preview_app.py` 等占用相机的程序。
+
+---
+
+## 4 部署与配置
+
+### 4.1 安装依赖
+
+```powershell
+cd lora_grasp
+pip install -r requirements-qr.txt
+```
+
+### 4.2 配置设备参数（`config/config.py`）
+
+按现场修改：
+
+1. `ROBOT_CONFIG`：机械臂 IP、端口，默认 `192.168.1.18:8080`。
+2. `MQTT_CONFIG`：
+   - `host` / `port`：Broker 地址（可用命令行 `--host` `--port` 覆盖）；
+   - `module_id`：默认 `trm-001`（可用 `--module-id` 覆盖）；
+   - `topic_base`：默认 `xby/target_recognition/v1`；
+   - `username` / `password`：Broker 启用认证时填写（当前命令行未暴露，需在本文件设置）；
+   - `heartbeat_interval_s`：心跳周期，默认 2 秒。
+3. `GRIPPER_CAN_CONFIG`：现场 CAN 适配器通道、位速率等，默认已按 USBCANFD-200U 配置；若不使用夹爪将 `enabled` 设为 `false`。
+4. `SAMPLE_CAN_CONFIG`：采样罐动作电平类型与脉宽，默认 24 V 脉冲、各动作脉宽按 20261203 协议。
+5. `MODE_CONFIG`：手动模式速度上限（默认 30%）、点动周期与角速度系数。
+
+### 4.3 配置并完成二维码标定（`config/qr_grasp.local.json`）
+
+`config/qr_grasp.example.json` 仅为模板（标定为空、运动未启用），不能直接用于识别/抓取。现场步骤：
+
+1. 复制模板为本地配置：
+
+```powershell
+Copy-Item config/qr_grasp.example.json config/qr_grasp.local.json
+```
+
+2. 按 `docs/qr_grasp.md` 完成：二维码打印与实测尺寸、`T_flange_camera` 手眼标定、`T_flange_tcp` / `T_sdk_tcp`、`calibration_version`、罐型尺寸 `marker_size_m`、两罐型 `CAN_A` / `CAN_B` 配置。
+3. 抓取几何与速度不在 JSON 中，而在 `scripts/grasp_preview_app.py` 顶部常量，现场已验证值出厂即固化；仅在重新验证后修改。
+4. 必须保证服务进程对 `dataset/qr_observations/` 目录可写，用于保存识别缓存和 IK 种子缓存。若现场移动过罐子/改变了工位，需删除旧的 `qr_tag_cache.json` 或重新示教识别，避免旧缓存误导。
+
+### 4.4 参数配置接口可调项
+
+前端可通过 `down/config/get` / `down/config/set` 调整的键（见 `communication/module_config.py`）：识别置信度、搜索策略、抓取偏移/速度、任务默认超时 `task.default_timeout_ms`、光源最大亮度等。相机/标定/机械臂底层参数不向前端开放。
+
+---
+
+## 5 启动与停止
+
+### 5.1 先启动 Broker
+
+本服务不启动 Broker。客户环境需先准备好 MQTT Broker（例如本机 1883 端口）。Broker 未启动或地址错误时，服务在启动阶段连接失败并退出，需由外部守护程序负责拉起或人工重启。
+
+### 5.2 正式启动（生产环境）
+
+```powershell
+cd lora_grasp
+python scripts/run_mqtt_service.py ^
+  --runtime hardware ^
+  --vision qr ^
+  --qr-config config/qr_grasp.local.json ^
+  --host 127.0.0.1 ^
+  --port 1883 ^
+  --module-id trm-001 ^
+  --log-level INFO
+```
+
+参数说明：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--runtime` | `mock` | **生产必须传 `hardware`**；`mock` 仅用于无硬件协议联调 |
+| `--vision` | `qr` | 二维码管线（推荐，正式交付）；`model` 为原模型检测管线（需 Detectron2/模型权重） |
+| `--qr-config` | 示例文件 | **生产必须指向现场标定文件 `config/qr_grasp.local.json`** |
+| `--host` / `--port` | `127.0.0.1` / `1883` | Broker 地址 |
+| `--module-id` | `trm-001` | 模块编号，决定 Topic 前缀 |
+| `--log-level` | `INFO` | 日志级别；抓取过程日志前缀 `[grasp_preview]` |
+
+### 5.3 内部联调方式（可选）
+
+```powershell
+# 无硬件，验证协议报文回路
+python scripts/run_mqtt_service.py --runtime mock
+
+# 内部网页测试台（不是客户交付入口）
+python scripts/mqtt_test_app.py                 # Mock 回环
+python scripts/mqtt_test_app.py --hardware      # 真实硬件回环
+python scripts/mqtt_test_app.py --broker-host 127.0.0.1
+```
+
+### 5.4 停止
+
+在控制台 `Ctrl+C` 可正常退出：服务会先下发停止任务、断开设备（`runtime.shutdown()`）再退出。现场建议用进程管理器/计划任务保持常驻，并保留标准输出日志。
+
+---
+
+## 6 启动后操作顺序与自检
+
+1. 服务启动后自动连接 Broker，订阅 `xby/target_recognition/v1/{module_id}/down/#`，并开始发布 `up/heartbeat`（默认 2 秒）和 retained 的 `up/status`。
+2. 前端订阅 `up/#`，确认收到心跳。
+3. 下发初始化：
+
+```json
+{
+  "command": "initialize",
+  "timeout_ms": 30000,
+  "parameters": {}
+}
+```
+
+检查 `up/control/response.payload.accepted == true`，再查 `up/status` 确认 `devices.robot_arm.online`、`devices.depth_camera.online` 等。初始化失败时 `accepted=false`、`code=init_failed`，并进入 `fault` 状态，需排查后重新初始化。
+4. 确认模式为 `auto`（默认）。若当前为 `manual`，先发 `down/mode/set` 切回 `auto`。
+5. 下发识别任务验证二维码识别（`task_id` 自定，`target_id` 为码内容 `CAN_A` / `CAN_B`；不传则用配置默认目标）。
+6. 确认现场标定和位姿后下发抓取任务。
+7. 手动/运维接口按需使用：模式切换、手动关节、摇杆点动、采样罐动作、配置查询、光源控制。
+
+自检示例命令（使用仓库自带模拟前端）：
+
+```powershell
+python examples/mqtt_frontend_demo.py --task initialize
+python examples/mqtt_frontend_demo.py --task set_auto
+python examples/mqtt_frontend_demo.py --task recognize --target-id CAN_A
+python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
+```
+
+---
+
+## 7 MQTT 接口约定
+
+### 7.1 通用消息封装
+
+所有上下行 payload 均为 JSON，外层封装统一字段：`protocol`（固定 `xby.target_recognition.mqtt`）、`version`（当前代码为 `0.4`）、`message_id`、`correlation_id`、`timestamp`、`source`、`target`、`module_id`、`message_type`、`payload`。
+
+### 7.2 Topic 清单
+
+基础前缀：`xby/target_recognition/v1/{module_id}`
+
+| 方向 | Topic | 用途 |
+| --- | --- | --- |
+| 前端→模块 | `down/control/request` | initialize/start/stop/pause/resume/reset/emergency_stop/set_mode |
+| 模块→前端 | `up/control/response` | 控制响应 |
+| 前端→模块 | `down/mode/set` | 自动/手动模式切换 |
+| 模块→前端 | `up/mode/response` | 模式切换响应 |
+| 前端→模块 | `down/manual/joint/request` | 手动关节目标角度运动（movej） |
+| 模块→前端 | `up/manual/joint/response` | 手动关节运动响应 |
+| 前端→模块 | `down/manual/joint/jog/request` | 摇杆拨杆连续点动（20261203） |
+| 模块→前端 | `up/manual/joint/jog/response` | 点动响应（20261203） |
+| 前端→模块 | `down/sample_can/request` | 采样罐动作（20261203） |
+| 模块→前端 | `up/sample_can/response` | 采样罐动作响应（20261203） |
+| 前端→模块 | `down/task/recognize/request` | 目标识别任务（二维码识别） |
+| 前端→模块 | `down/task/grasp/request` | 抓取任务 |
+| 前端→模块 | `down/task/control/request` | 任务停止/取消/暂停 |
+| 模块→前端 | `up/task/progress` | 任务阶段进度 |
+| 模块→前端 | `up/task/result` | 任务最终结果 |
+| 前端→模块 | `down/status/get` | 状态查询 |
+| 模块→前端 | `up/status` | 系统总体状态（retained） |
+| 模块→前端 | `up/device/status` | 设备与算法状态 |
+| 前端→模块 | `down/config/get` `down/config/set` | 参数查询/设置 |
+| 模块→前端 | `up/config/response` | 参数与光源响应 |
+| 前端→模块 | `down/light/control` | 光源控制 |
+| 模块→前端 | `up/alarm` | 故障与报警 |
+| 模块→前端 | `up/heartbeat` | 心跳（含遗嘱消息） |
+| 模块→前端 | `up/event` | 普通事件（如异步手动运动完成） |
+
+字段级定义、错误码、示例报文见：
+
+- `docs/MQTT接口通信协议_V0.3.md`（模式、手动关节、配置、光源、状态、报警、心跳等）
+- `docs/MQTT接口通信协议（20261203新增）.pdf`（摇杆点动、采样罐）
+
+### 7.3 二维码识别/抓取任务说明
+
+识别任务请求关键字段：
+
+```json
+{
+  "task_id": "task-20261218-0001",
+  "task_type": "recognize",
+  "target_id": "CAN_A",
+  "timeout_ms": 30000
+}
+```
+
+抓取任务请求关键字段：
+
+```json
+{
+  "task_id": "task-20261218-0002",
+  "task_type": "grasp",
+  "target_id": "CAN_A",
+  "timeout_ms": 60000
+}
+```
+
+要点：
+
+1. `target_id` 即二维码内容（如 `CAN_A`、`CAN_B`），必须存在于 `qr_grasp.local.json` 的 `cans` 中；不传时使用配置默认目标（默认 `CAN_A`）。传了不存在的值返回失败 `unknown_target_id: <值>`。
+2. `task_id` 必须每次任务唯一。服务在异步执行模式下会缓存最近 100 个任务结果，重复的 `task_id` 不会重做抓取，而是返回 `duplicate_task_in_progress` 或缓存结果；重启缓存清空。
+3. 自动任务在后台线程执行，抓取运动期间仍可处理 `stop` / `emergency_stop` / `status/get` 等消息。
+4. 成功结果（二维码管线）关键字段：
+
+```json
+{
+  "task_id": "task-20261218-0002",
+  "task_type": "grasp",
+  "status": "completed",
+  "success": true,
+  "duration_ms": 18500,
+  "failure_reason": null,
+  "recognition_result": {"detected": true, "pipeline": "grasp_preview_app"},
+  "grasp_result": {"robot_result": "completed", "gripper_result": "closed"}
+}
+```
+
+`gripper_result` 为 `closed` 表示 CAN 夹爪已执行闭爪指令，`not_closed` 表示未执行或夹爪未连接（此时仍可能已运动到位，需结合现场日志确认，不要假设已夹牢）。
+
+5. 失败结果 `status=failed`，`failure_reason` 为具体原因（如 `qr_task_failed`、`qr_target_not_found`、`not_initialized`、`mode_mismatch`、`task_busy`、`system_not_ready`、`robot_motion_failed`、`joint_2_limit_exceeded` 等），`message` 附带最后几条流程日志，便于定位。
+6. 抓取识别成功后会更新 `dataset/qr_observations/qr_tag_cache.json` 和 `grasp_seed_cache.json`，用于下一次快速识别与 IK 选解；它们属于运行缓存，不属于配置。
+7. 识别/抓取的几何、速度、J2 限位等由 `scripts/grasp_preview_app.py` 常量决定；MQTT 请求中的 `grasp` 参数不覆盖该管线参数（与操作员验证流程保持一致）。
+
+### 7.4 分类说明（不同 `task_type`）
+
+当前二维码管线按请求路由：
+
+- `down/task/recognize/request` 且 `task_type` 为 `recognize`（或省略）：只识别，不运动；
+- `down/task/grasp/request` 且 `task_type` 不为 `recognize`：识别 + 抓取运动；若请求显式带 `task_type: "recognize"`，仍按仅识别处理。
+
+---
+
+## 8 状态、报警与安全机制
+
+### 8.1 状态与能力
+
+`up/status` 中二维码管线关键字段：
+
+- `system_state`：`offline / idle / running / paused / manual_moving / manual_jogging / fault / emergency_stop` 等；
+- `operation_mode`：`auto` / `manual`；
+- `current_task_id`、`current_joints`（6 关节角度，deg）；
+- `devices`：`depth_camera`（online/state，彩色分辨率）、`robot_arm`（online/initialized/enabled/motion_state/fault）、`gripper`（online/state/fault）、`light`；
+- `algorithms`：`recognition.model = "qr_code"`，`localization.state = configured/uncalibrated`，`fusion.state = not_used`；
+- `qr_calibration_version`、`qr_profiles`（各罐型 `size_verified` / `calibrated`）；
+- `capabilities.automatic_grasp` 由 `qr_grasp.local.json` 的 `motion.enabled` 决定。
+
+### 8.2 安全约束
+
+1. 模式约束：识别/抓取任务仅 `auto` 模式接受；手动关节/点动仅 `manual` 模式接受。
+2. 急停：`control/request` 的 `emergency_stop` 在任意模式立即生效，停止点动、采样罐、夹爪、机械臂运动。急停后手动运动一律拒绝，需先 `reset`。
+3. 手动模式速度上限默认 30%；手动目标关节数必须为 6；点动方向必须为 `increase/hold/decrease`，全 `hold` 立即停止。
+4. 抓取管线的硬限位：J2 预检 ≥99.5° 拒绝、执行中 J2 >100° 停止；入口直线每步 10 mm、位置误差 >6 mm 或 J2 超限即停止。
+5. 抓取失败或取消时服务会调用机械臂停止运动（`stop_motion`）；若停止失败进入 `fault`，需检查设备后重新 `initialize`。
+6. 任务被 `stop` / `cancel` / 急停中止后，不续接旧轨迹；后续需 `reset` 再提交新的唯一 `task_id` 任务。
+7. 不运动不抓取的检查：建议现场先只发识别任务确认识别位姿和稳定性，再允许抓取任务。
+
+---
+
+## 9 运行维护
+
+1. **单实例**：同一设备上只运行一个 `run_mqtt_service.py` 且不要并行运行预览程序，避免抢占 D435 相机和 CAN 适配器。
+2. **日志**：控制台输出同时进入进程日志时，抓取流程日志带 `[grasp_preview]` 前缀；失败响应中的 `message` 一般包含最后 3 条流程日志。
+3. **缓存目录**：`dataset/qr_observations/` 必须可写；移动工位或更换罐子后应清理/重采缓存。
+4. **Broker 认证**：在 `config/config.py` 的 `MQTT_CONFIG` 中配置 `username`/`password`；服务使用 `client_id = target-recognition-{module_id}`，Last Will 为 retained 的 `up/status` 离线消息。
+5. **重复消息**：服务对重复 `task_id` 的 QoS1 重发做幂等保护；前端重试请使用新的 `task_id`，或先查询任务状态/结果。
+6. **断线**：MQTT 断开会触发运行中异步任务停止（`stop`）。重连后前端应主动发 `down/status/get` 刷新状态。
+7. **重启**：重启会清除内存中的任务结果缓存，需重新 `initialize`。
+
+---
+
+## 10 故障排查表
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 启动即报连接错误退出 | Broker 未启动、地址/端口不对、认证失败 | 先启动 Broker；核对 `--host/--port` 与 `MQTT_CONFIG`；检查用户名密码 |
+| `initialize` 返回 `init_failed` | 机械臂连不上或相机初始化失败 | 查 `up/status.device_errors`；核对机械臂 IP/网线/SDK；关闭占用相机的程序；确认 USB3.0 连接 |
+| 识别返回 `not_initialized` | 未初始化或设备就绪标志为 false | 先发 `initialize` 并确认 `accepted=true` |
+| 识别失败 `qr_target_not_found` / 抓取失败 `qr_task_failed` | 码不在视野/太小/反光/距离不合适；`qr_grasp.local.json` 中 `T_flange_camera` 为空或未标定 | 检查 `grasp_preview_app.py` 交互预览识别是否正常；补全标定；按 `docs/qr_grasp.md` 调整距离/光照/尺寸 |
+| 识别一直 `task_busy` | 上一次任务未结束，或重复任务仍在跑 | 等待结束；检查 `status.current_task_id`；不要复用同一 `task_id` |
+| 任务返回 `mode_mismatch` | 在 `manual` 模式下发了识别/抓取，或在 `auto` 模式下发了手动指令 | `down/mode/set` 切换到对应模式 |
+| 任务返回 `system_not_ready` / `reset_required` | 发生过停止、取消、急停或故障 | 发 `control/request` 的 `reset`（故障态需重新 `initialize`） |
+| 抓取成功但 `gripper_result=not_closed` | CAN 夹爪未连接或适配器异常 | 检查 `GRIPPER_CAN_CONFIG.enabled`、USBCANFD-200U 连接和 zlgcan 驱动、CAN 总线供电 |
+| `sample_can` 返回 `device_not_connected` | 采样罐执行机构未就绪（依赖机械臂工具端供电） | 确认机械臂连接；核对 `SAMPLE_CAN_CONFIG` |
+| 手动运动/点动被拒绝 | 非手动模式、急停/故障、速度超限、关节数不对、`jog_busy` | 按错误码提示处理；`hold` 全部回中停止点动 |
+| 提示 `unknown_target_id` | `target_id` 不在 `qr_grasp.local.json` 的 `cans` 中 | 使用 `CAN_A` / `CAN_B` 等已配置码内容 |
+
+---
+
+## 11 交付验收检查清单
+
+- [ ] 依赖安装完成，`python -c "import paho, cv2, numpy, pyrealsense2, Robotic_Arm"` 可导入（按现场实际 SDK 安装方式）。
+- [ ] Broker 可被服务与前端访问。
+- [ ] `config/config.py` 中机械臂 IP、MQTT 地址、夹爪/采样罐配置与现场一致。
+- [ ] `config/qr_grasp.local.json` 已按现场标定填写，且已备份。
+- [ ] 正式启动命令带 `--runtime hardware --vision qr --qr-config config/qr_grasp.local.json`。
+- [ ] 服务启动后前端收到 `up/heartbeat` 与 `up/status`。
+- [ ] `initialize` 成功，状态各设备 `online=true`。
+- [ ] `recognize` 返回 `success=true`，`recognition_result.pipeline=grasp_preview_app`。
+- [ ] `grasp` 返回 `success=true`，机械臂按验证管线到达抓取位；闭爪结果与现场实际一致。
+- [ ] 手动模式切换、手动关节/点动、急停、停止、复位流程验证通过。
+- [ ] 故障场景（未初始化、模式不匹配、重复任务、相机占用）返回预期错误码。
+- [ ] 已确认 `scripts/mqtt_test_app.py` 仅作内部调试，不随客户生产启动。
+
+---
+
+## 12 已知限制与说明
+
+1. 二维码抓取管线（`grasp_preview_app.py`）使用操作员验证的固定几何与速度常量；`grasp` 请求中的几何/速度字段不覆盖这些常量。如需可配置化，需要重新验证后再评估改动。
+2. 二维码管线的抓取任务整体执行时间未额外套用 MQTT 请求 `timeout_ms` 的总超时定时器；内部单帧识别使用 `auto_grasp.RECOGNIZE_TIMEOUT_MS`（配置调优值，且不小于 30 秒）。内部流程层有 J2 限位、误差校验和停止响应。
+3. `recognize`/`grasp` 返回的 `location_result` 结构在二维码预览管线下与旧模型管线不同；前端请以 `success`、`status`、`failure_reason`、`grasp_result.gripper_result` 为主要判断依据。
+4. 夹爪为 CAN 速度模式开环定时控制，无位置/夹持反馈，`grasp_verified` 无法给出；夹牢与否需现场通过后续检测/人工确认。
+5. 采样罐动作当前通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`），非独立 CAN 帧；如现场机构要求 CAN 帧，需按供应商协议扩展 `SAMPLE_CAN_CONFIG`。
+6. 二维码管线不使用全局感知相机和多源融合（`fusion.state=not_used`），`config.py` 中的 `CAMERA_CONFIG` 仅用于 `--vision model` 模型路径。
+7. `--vision model` 模型路径需要 Detectron2、权重文件等 `requirements.txt` 依赖，非本次二维码交付主路径。
+8. `docs/qr_grasp.md` 第 6 节中关于 `plan_grasp` 的旧描述对应旧管线；以本交付文档和 `QRPreviewRuntime` 代码为准。
+
+---
+
+## 13 参考文档
+
+- `docs/MQTT接口通信协议_V0.3.md`
+- `docs/MQTT接口通信协议（20261203新增）.pdf`
+- `docs/qr_grasp.md`
+- `docs/目标识别模块集成开发技术协议V1.0_20261008.docx`
+- `docs/目标识别与机械臂抓取项目计划_截至20261220.md`
+
+---
+
+## 附：本次交付代码变更摘要（2026-12-18）
+
+| 文件 | 变更 |
+| --- | --- |
+| `communication/qr_runtime.py` | 新增 `_PreviewObserver`、`QRPreviewRuntime`；MQTT 二维码任务的 `recognize`/`grasp` 改为 `grasp_preview_app.run_once`；补充分辨率/标定加载 `gp.load_calibration`、`target_id` 校验与默认目标覆盖、夹爪闭爪逻辑 |
+| `scripts/run_mqtt_service.py` | `--vision qr` 由 `QRRecognitionRuntime` 切换为 `QRPreviewRuntime` |
+| `scripts/mqtt_test_app.py` | 删除 `ScriptQrRuntime` 及 lambda 递归覆盖，统一使用 `QRPreviewRuntime` |
