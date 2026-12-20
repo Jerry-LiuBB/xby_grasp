@@ -16,18 +16,16 @@ from .sample_can import SampleCanBusyError, SampleCanDeviceError
 try:
     from config.config import (
         CAMERA_CONFIG,
-        CAN_GATEWAY_CONFIG,
+        CONTROL_CAN_CONFIG,
         GRASP_CONFIG,
-        GRIPPER_CAN_CONFIG,
         MODE_CONFIG,
         OBJECT_CONFIG,
         SAMPLE_CAN_CONFIG,
     )
 except ImportError:  # pragma: no cover - keep module importable outside project scripts
-    CAN_GATEWAY_CONFIG = {"enabled": False}
+    CONTROL_CAN_CONFIG = {"enabled": False}
     CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
     GRASP_CONFIG = {}
-    GRIPPER_CAN_CONFIG = {"enabled": False}
     OBJECT_CONFIG = {}
     MODE_CONFIG = {}
     SAMPLE_CAN_CONFIG = {"enabled": False}
@@ -42,10 +40,10 @@ class HardwareRecognitionRuntime:
     Robotic_Arm SDK) are imported lazily so this module can be imported safely
     on any machine.
 
-    The global camera, CAN gripper motor, and sample-can actuator are optional
-    injectables.  The gripper is driven directly over CAN in speed mode; the
-    supplier MQTT-to-CAN gateway is retained only for the switch-only light.
-    A light device must implement `set_light(on: bool) -> bool`.
+    The gripper and the light share one manual-control CAN device: the 0x204
+    frame carries the gripper command in Byte0 and the light state in Byte1
+    (机械臂手动接口需求V2).  The global camera and the sample-can actuator stay
+    optional injectables, and the actuator still uses the arm's tool voltage.
     """
 
     def __init__(
@@ -57,7 +55,7 @@ class HardwareRecognitionRuntime:
         detector: Optional[Any] = None,
         transform: Optional[Any] = None,
         global_camera: Optional[Any] = None,
-        light_device: Optional[Any] = None,
+        control_can: Optional[Any] = None,
     ) -> None:
         self.mode_config = merge_mode_config(mode_config or MODE_CONFIG)
         self.module_config = ModuleConfig()
@@ -81,10 +79,12 @@ class HardwareRecognitionRuntime:
         self._detector = detector
         self._transform = transform
         self._global_camera = global_camera
-        self._light_device = light_device
+        self._light_device = None
         self._device_errors: Dict[str, str] = {}
         self._robot_connected = False
         self._gripper_connected = False
+        self._control_can = control_can
+        self._control_can_connected = False
         self._pending_manual_motion: Optional[Dict[str, Any]] = None
         self._jog: Optional[Any] = None
         self._sample_can: Optional[Any] = None
@@ -110,19 +110,49 @@ class HardwareRecognitionRuntime:
         self._device_errors.pop("robot_arm", None)
         return True
 
+    def _ensure_control_can(self) -> bool:
+        """Connect the shared 0x204 manual-control CAN device (gripper + light)."""
+        if self._control_can_connected:
+            return True
+        if self._control_can is None:
+            if not CONTROL_CAN_CONFIG.get("enabled"):
+                self._device_errors["control_can"] = (
+                    "manual control CAN is disabled; set CONTROL_CAN_CONFIG['enabled']=true "
+                    "and configure interface/channel for the CAN adapter"
+                )
+                return False
+            try:
+                from communication.control_can import ControlCanDevice
+            except Exception as exc:  # pragma: no cover - hardware boundary
+                self._device_errors["control_can"] = str(exc)
+                return False
+            self._control_can = ControlCanDevice(CONTROL_CAN_CONFIG)
+        try:
+            connected = bool(self._control_can.connect())
+        except Exception as exc:  # pragma: no cover - hardware boundary
+            self._control_can_connected = False
+            self._device_errors["control_can"] = str(exc)
+            return False
+        if not connected:
+            self._control_can_connected = False
+            self._device_errors["control_can"] = "manual control CAN adapter connect failed"
+            return False
+        self._control_can_connected = True
+        self._device_errors.pop("control_can", None)
+        return True
+
     def _ensure_gripper(self) -> bool:
         if self._gripper is not None:
             return True
-        if not GRIPPER_CAN_CONFIG.get("enabled"):
-            self._device_errors["gripper"] = (
-                "gripper CAN is disabled; set GRIPPER_CAN_CONFIG['enabled']=true "
-                "and configure interface/channel for the CAN adapter"
+        if not self._ensure_control_can():
+            self._device_errors["gripper"] = self._device_errors.get(
+                "control_can", "manual control CAN unavailable"
             )
             return False
         try:
-            from gripper.gripper import create_gripper
+            from gripper.gripper import Gripper
 
-            self._gripper = create_gripper()
+            self._gripper = Gripper(self._control_can)
             return True
         except Exception as exc:  # pragma: no cover - hardware boundary
             self._device_errors["gripper"] = str(exc)
@@ -149,29 +179,14 @@ class HardwareRecognitionRuntime:
     def _ensure_light(self) -> bool:
         if self._light_device is not None:
             return True
-        gateway = CAN_GATEWAY_CONFIG
-        if not gateway.get("enabled"):
-            self._device_errors["light"] = "CAN light gateway is not configured"
-            return False
-        try:
-            from communication.can_gateway import CanMqttLight, MqttCanTransport
-
-            transport = MqttCanTransport(
-                host=gateway["host"],
-                port=gateway["port"],
-                command_topic=gateway.get("light_command_topic"),
-                response_topic=gateway.get("light_response_topic"),
-                device="light",
-                username=gateway.get("username"),
-                password=gateway.get("password"),
-                keepalive_s=gateway.get("keepalive_s", 30),
-                timeout_s=gateway.get("response_timeout_s", 5.0),
+        if not self._ensure_control_can():
+            self._device_errors["light"] = self._device_errors.get(
+                "control_can", "manual control CAN unavailable"
             )
-            self._light_device = CanMqttLight(transport)
-            return True
-        except Exception as exc:  # pragma: no cover - hardware boundary
-            self._device_errors["light"] = str(exc)
             return False
+        self._light_device = self._control_can
+        self.light_state["online"] = True
+        return True
 
     def _ensure_camera(self) -> bool:
         if self._camera is not None:
@@ -263,7 +278,7 @@ class HardwareRecognitionRuntime:
                 self.light_state["online"] = True
                 self._device_errors.pop("light", None)
             else:
-                errors["light"] = self._device_errors.get("light", "light gateway connection failed")
+                errors["light"] = self._device_errors.get("light", "light CAN connect failed")
         else:
             errors["light"] = self._device_errors.get("light", "light device not provided")
 
@@ -275,6 +290,8 @@ class HardwareRecognitionRuntime:
         elif not robot_ok:
             errors["sample_can"] = "sample-can output needs the robot arm connection"
 
+        if "control_can" in self._device_errors:
+            errors.setdefault("control_can", self._device_errors["control_can"])
         self._device_errors = errors
         return {
             "robot_ok": robot_ok,
@@ -717,6 +734,14 @@ class HardwareRecognitionRuntime:
             except Exception:
                 pass
             self._gripper_connected = False
+        if self._control_can is not None:
+            try:
+                self._control_can.disconnect()
+            except Exception:
+                pass
+            self._control_can_connected = False
+            self._light_device = None
+            self.light_state["online"] = False
         if self._robot_connected and self._robot is not None:
             try:
                 self._robot.disconnect()
@@ -744,6 +769,8 @@ class HardwareRecognitionRuntime:
         if error:
             return error
 
+        if self._light_device is None:
+            self._ensure_light()
         if self._light_device is not None:
             on = changes.get("on", self.light_state["on"])
             try:
@@ -753,9 +780,14 @@ class HardwareRecognitionRuntime:
             if not ok:
                 return {"accepted": False, "code": "light_device_error", "message": "light device rejected the command"}
             self.light_state.update({"online": True, "on": on})
+        elif CONTROL_CAN_CONFIG.get("enabled"):
+            return {
+                "accepted": False,
+                "code": "light_device_error",
+                "message": self._device_errors.get("control_can", "manual control CAN unavailable"),
+            }
         else:
-            # No physical light device wired yet: keep and report the requested
-            # state so the frontend can validate its control path.
+            # 未配置 CAN 时不接灯，仅回显请求状态，方便前端联调。
             self.light_state.update(changes)
             self.light_state.setdefault("on", False)
             self.light_state["brightness_supported"] = False

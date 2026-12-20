@@ -69,7 +69,7 @@
 | `communication/manual_motion.py` | 模式切换、手动关节/点动校验 |
 | `communication/module_config.py` | 运行期参数配置存储与校验 |
 | `communication/sample_can.py` | 采样罐动作执行（机械臂工具端 24 V 脉冲） |
-| `communication/gripper_can.py`、`communication/can_gateway.py` | 夹爪 CAN 速度控制、光源网关（可选） |
+| `communication/control_can.py` | 0x204 手动控制 CAN（夹爪 Byte0 / 灯光 Byte1 共用一帧，0x3B7 反馈） |
 | `robot/`、`camera/`、`gripper/`、`vision/`、`utils/` | 设备封装、RealSense 相机、夹爪、二维码位姿检测、标定与几何工具 |
 | `config/config.py` | 全部设备与运行配置 |
 | `config/qr_grasp.example.json` | 二维码标定配置模板（现场需复制为 `config/qr_grasp.local.json` 并填入实测标定） |
@@ -102,9 +102,9 @@
 | --- | --- | --- |
 | RealMan 机械臂 | 网口，服务主动连接 | `config/config.py` → `ROBOT_CONFIG`：`host=192.168.1.18`、`port=8080` |
 | Intel RealSense D435 | USB 3.0，彩色 + 深度 | 二维码管线使用 `qr_grasp.local.json` 的 `camera.color_size`（默认 1280×720）；模型管线使用 `config.py` 的 `CAMERA_CONFIG`（848×480，彩色 30 fps、深度 90 fps） |
-| CAN 夹爪 | USBCANFD-200U，1 Mbps 仲裁 / 5 Mbps 数据，CAN FD | `config.py` → `GRIPPER_CAN_CONFIG`（`enabled=true`，`interface=zlgcan`，`channel=0`，`device_type=41`） |
+| CAN 夹爪与灯光 | USBCANFD-200U，500 kbps 仲裁 / 5 Mbps 数据，CAN FD | `config.py` → `CONTROL_CAN_CONFIG`（`enabled=true`，`interface=zlgcan`，`channel=0`，`device_type=41`，`control_id=0x204`，`feedback_id=0x3B7`） |
 | 采样罐执行机构 | 机械臂工具端 24 V 输出 | `config.py` → `SAMPLE_CAN_CONFIG`（`voltage_type=3`，关断 `0`） |
-| 光源 | 可选（默认未接） | `CAN_GATEWAY_CONFIG` 或注入 `light_device` |
+| 光源 | 可选（默认未接） | 与夹爪共用 `CONTROL_CAN_CONFIG`，走 0x204 的 Byte1 |
 
 > 注意：同一时间只能有一个进程占用 D435。运行本服务前，必须关闭 `main.py`、`preview_camera.py`、`grasp_preview_app.py` 等占用相机的程序。
 
@@ -130,7 +130,7 @@ pip install -r requirements-qr.txt
    - `topic_base`：默认 `xby/target_recognition/v1`；
    - `username` / `password`：Broker 启用认证时填写（当前命令行未暴露，需在本文件设置）；
    - `heartbeat_interval_s`：心跳周期，默认 2 秒。
-3. `GRIPPER_CAN_CONFIG`：现场 CAN 适配器通道、位速率等，默认已按 USBCANFD-200U 配置；若不使用夹爪将 `enabled` 设为 `false`。
+3. `CONTROL_CAN_CONFIG`：现场 CAN 适配器通道、位速率等，默认已按 USBCANFD-200U 配置；夹爪与灯光共用该设备，不使用夹爪/灯光时将 `enabled` 设为 `false`。
 4. `SAMPLE_CAN_CONFIG`：采样罐动作电平类型与脉宽，默认 24 V 脉冲、各动作脉宽按 20261203 协议。
 5. `MODE_CONFIG`：手动模式速度上限（默认 30%）、点动周期与角速度系数。
 
@@ -384,7 +384,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | 识别一直 `task_busy` | 上一次任务未结束，或重复任务仍在跑 | 等待结束；检查 `status.current_task_id`；不要复用同一 `task_id` |
 | 任务返回 `mode_mismatch` | 在 `manual` 模式下发了识别/抓取，或在 `auto` 模式下发了手动指令 | `down/mode/set` 切换到对应模式 |
 | 任务返回 `system_not_ready` / `reset_required` | 发生过停止、取消、急停或故障 | 发 `control/request` 的 `reset`（故障态需重新 `initialize`） |
-| 抓取成功但 `gripper_result=not_closed` | CAN 夹爪未连接或适配器异常 | 检查 `GRIPPER_CAN_CONFIG.enabled`、USBCANFD-200U 连接和 zlgcan 驱动、CAN 总线供电 |
+| 抓取成功但 `gripper_result=not_closed` | CAN 夹爪未连接或适配器异常 | 检查 `CONTROL_CAN_CONFIG.enabled`、USBCANFD-200U 连接和 zlgcan 驱动、CAN 总线供电 |
 | `sample_can` 返回 `device_not_connected` | 采样罐执行机构未就绪（依赖机械臂工具端供电） | 确认机械臂连接；核对 `SAMPLE_CAN_CONFIG` |
 | 手动运动/点动被拒绝 | 非手动模式、急停/故障、速度超限、关节数不对、`jog_busy` | 按错误码提示处理；`hold` 全部回中停止点动 |
 | 提示 `unknown_target_id` | `target_id` 不在 `qr_grasp.local.json` 的 `cans` 中 | 使用 `CAN_A` / `CAN_B` 等已配置码内容 |

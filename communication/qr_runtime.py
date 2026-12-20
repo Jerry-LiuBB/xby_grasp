@@ -77,6 +77,11 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
             errors["gripper"] = str(exc)
         if not gripper_ok:
             errors.setdefault("gripper", self._device_errors.get("gripper", "gripper CAN not configured"))
+        try:
+            if not self._ensure_light():
+                errors.setdefault("light", self._device_errors.get("light", "light CAN unavailable"))
+        except Exception as exc:
+            errors["light"] = str(exc)
         for device in ("robot_arm", "depth_camera", "gripper"):
             self._device_errors.pop(device, None)
         self._device_errors.update(errors)

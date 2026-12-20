@@ -28,7 +28,7 @@ MQTT 二维码识别/抓取使用与 [scripts/grasp_preview_app.py](scripts/gras
 |------|------|------|
 | 机械臂 | RealMan 系列 | 使用 RealMan 官方 Python SDK |
 | 相机 | Intel RealSense D435 | 深度相机 |
-| 夹爪 | CAN 速度模式电机 + 定制夹持板 | 按 `docs/电机速度控制指令.xlsx` 的 CAN 帧控制 |
+| 夹爪 | 手动控制 CAN 帧（0x204）+ 定制夹持板 | 按 `docs/机械臂手动接口需求V2.xlsx` 的 Byte0 指令控制 |
 | 控制器 | PC | Windows/Linux，建议配置 GPU |
 
 ## 软件环境
@@ -188,37 +188,32 @@ CAMERA_CONFIG = {
 
 二维码管线的相机分辨率取自 `config/qr_grasp.local.json` 的 `camera.color_size`（未配置时默认 1280×720）；上述 `CAMERA_CONFIG` 主要用于 `--vision model` 模型管线。
 
-#### 夹爪配置
+#### 夹爪与手动控制 CAN 配置
 ```python
 GRIPPER_CONFIG = {
-    "open_speed_rpm": -10,      # 反转张开
-    "close_speed_rpm": 10,      # 正转闭合
-    "open_duration_s": 1.0,     # 张开行程时间
-    "close_duration_s": 1.0,    # 闭合行程时间
+    "open_duration_s": 1.0,     # 张开行程时间，到时自动发停止
+    "close_duration_s": 1.0,    # 闭合行程时间，到时自动发停止
 }
 
-GRIPPER_CAN_CONFIG = {
-    "enabled": True,            # 不使用夹爪时改为 False
-    "interface": "zlgcan",      # USBCANFD-200U 使用 zlgcan；其他适配器按 python-can 接口填写
-    "channel": 0,               # 对应接口通道
+CONTROL_CAN_CONFIG = {
+    "enabled": True,            # 实机使用前改为 True
+    "interface": "zlgcan",      # zlgcan 驱动 USBCANFD-200U，其它值走 python-can
+    "channel": 0,
     "device_type": 41,          # ZCAN_USBCANFD_200U
     "device_index": 0,
-    "bitrate": 1000000,         # 仲裁域 1 Mbps
-    "fd": True,                 # 数据域 5 Mbps，需 CAN FD
-    "data_bitrate": 5000000,
-    "resistance": 1,            # 120R 终端电阻
-    "command_id": 0x001,
-    "ack_id": 0x101,
-    "speed_id": 0x301,
-    "feedback_id": 0x501,
-    "raw_per_rpm": 500.0,       # 10 RPM 编码为 0x1388
-    "command_period_s": 0.02,
-    "handshake_timeout_s": 1.0,
-    "stop_hold_s": 0.1,         # 停止前保持 0 RPM 的时间
+    "bitrate": 500000,          # 仲裁域 500 kbps
+    "fd": True,                 # 设备端使用 CAN FD
+    "data_bitrate": 5000000,    # 数据域 5 Mbps
+    "resistance": 1,
+    "control_id": 0x204,        # 控制帧
+    "feedback_id": 0x3B7,       # 反馈帧
+    "command_period_s": 0.02,   # 20 ms 周期
+    "gripper_codes": {"none": 0x0, "open": 0x1, "close": 0x2, "stop": 0x3},
+    "light_codes": {"off": 0x0, "on": 0x1},
 }
 ```
 
-夹爪通过 CAN 速度模式控制：初始化依次发送 `0x001 02 49 00` 和 `0x001 02 30 02`，收到对应 `0x101` 应答后，以 20 ms 周期向 `0x301` 写入 int32 小端速度（10 RPM = `88 13 00 00`）。协议没有位置/限位反馈，开合按配置的转速和时长执行，结束后写 0 RPM。首次调试请降低转速和时长。采样罐 `sample_can` 接口通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`，默认 24 V 打开、0 V 关闭），动作类型和脉宽见 `SAMPLE_CAN_CONFIG`；未连接机械臂时返回 `device_not_connected`。
+夹爪和灯光共用一帧 CAN 控制报文（[机械臂手动接口需求V2](docs/机械臂手动接口需求V2.xlsx)）：`0x204` 的 Byte0 是夹爪指令（0x0 无效 / 0x1 张开 / 0x2 闭合 / 0x3 停止），Byte1 是灯光指令（0x0 关 / 0x1 开），Byte2~7 预留，20 ms 周期发送；`0x3B7` 是同格式反馈。协议没有位置/限位反馈，开合按配置时长执行，到时自动补发 0x3 停止。原来的 `0x001/0x301` 速度模式舵机协议与 MQTT→CAN 灯光网关已移除。采样罐 `sample_can` 接口通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`，默认 24 V 打开、0 V 关闭），动作类型和脉宽见 `SAMPLE_CAN_CONFIG`；未连接机械臂时返回 `device_not_connected`。
 
 #### 手眼标定配置
 ```python
@@ -388,7 +383,7 @@ python scripts/run_grasp_once_camera.py --qr-config config\qr_grasp.local.json -
 1. **初始化相机** - 启动 RealSense 相机并配置参数
 2. **初始化检测器** - 加载自定义训练模型或预训练模型
 3. **连接机器人** - 通过 RealMan 官方 Python SDK 建立机械臂连接
-4. **连接夹爪 CAN** - 建立 CAN 适配器连接并完成速度模式握手
+4. **连接夹爪与灯光 CAN** - 建立 CAN 适配器连接并开始 20 ms 周期控制帧发送
 5. **物体检测** - 实时检测目标物体
 6. **位姿估计** - 根据检测结果计算物体位姿
 7. **坐标转换** - 将像素坐标转换为机器人坐标
@@ -595,8 +590,7 @@ lora_grasp/
 │   ├── manual_motion.py       # 模式切换与手动运动校验
 │   ├── module_config.py       # 运行期参数配置
 │   ├── sample_can.py          # 采样罐 24 V 脉冲执行
-│   ├── gripper_can.py         # 夹爪 CAN 速度控制
-│   └── can_gateway.py         # 可选光源 CAN 网关
+│   └── control_can.py         # 0x204 手动控制 CAN（夹爪 + 灯光共用）
 ├── camera/
 │   └── realsense_camera.py    # RealSense相机接口
 ├── robot/
@@ -655,11 +649,11 @@ lora_grasp/
 - 阻塞式运动结果返回和当前位姿查询
 
 #### gripper/gripper.py
-实现末端夹爪高层控制接口，底层为 CAN 速度模式电机：
-- `open()` / `close()` 按配置的转速和行程时间开合
-- `stop()` 写 0 RPM
-- `get_feedback()` 返回最近一次 0x501 原始反馈
-- 具体 CAN 握手、`0x301` 周期速度报文和反馈解析在 `communication/gripper_can.py`
+实现末端夹爪高层控制接口，底层是手动控制 CAN 帧（0x204）：
+- `open()` / `close()` 发送 0x1 / 0x2，按配置时长等待后补发 0x3 停止
+- `stop()` 发送 0x3
+- `get_feedback()` 返回最近一次 0x3B7 反馈
+- 0x204 周期发送与 0x3B7 解析在 `communication/control_can.py`，灯光共用同一设备
 
 #### vision/object_detection.py
 基于 Detectron2 的物体检测模块：
@@ -730,19 +724,19 @@ robot.movej([0, -30, 60, 0, 45, 0], v=30, r=0)
 
 ### 夹爪控制接口
 
-夹爪由 CAN 速度模式电机驱动，高层接口保持 `open()` / `close()`：
+夹爪由手动控制 CAN 帧（0x204 Byte0）驱动，高层接口保持 `open()` / `close()`：
 
 ```python
 from gripper.gripper import create_gripper
 
 gripper = create_gripper()
 gripper.connect()
-gripper.open()       # GRIPPER_CONFIG["open_speed_rpm"] 转动 open_duration_s
-gripper.close()      # GRIPPER_CONFIG["close_speed_rpm"] 转动 close_duration_s
-gripper.stop()       # 立即写 0 RPM
+gripper.open()       # 0x204 Byte0 = 0x1，等待 open_duration_s 后发 0x3
+gripper.close()      # 0x204 Byte0 = 0x2，等待 close_duration_s 后发 0x3
+gripper.stop()       # 立即发 0x3
 ```
 
-CAN 帧、握手和反馈解析见 `communication/gripper_can.py`。`set_angle`/角度跟随接口已移除，因为当前硬件只提供速度模式。
+0x204/0x3B7 帧定义与解析见 `communication/control_can.py`；灯光通过同一设备的 Byte1 控制。`set_angle`/角度跟随接口已移除。
 
 ## 坐标系统
 

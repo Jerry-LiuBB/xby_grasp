@@ -216,9 +216,11 @@ python examples/mqtt_frontend_demo.py --task sample_can --action motor1_extend
 
 采样罐执行机构的 CAN 帧格式尚未随协议提供，需在 `config/config.py` 的 `SAMPLE_CAN_CONFIG` 中填入 `can_id`、`high_data`、`low_data` 并设 `enabled=true`；未配置时模块返回 `device_not_connected`，不会猜测报文。
 
-### 6.3 夹爪 CAN 速度控制
+### 6.3 夹爪与灯光 CAN 控制
 
-夹爪按 `docs/电机速度控制指令.xlsx` 使用速度模式：`0x001 02 49 00` 关闭 IAP，`0x001 02 30 02` 进入速度模式，`0x301` 每 20 ms 发送 int32 小端速度（10 RPM = `88 13 00 00`），`0x501` 为反馈。开合方向和行程时间在 `GRIPPER_CONFIG` 中配置；把 `GRIPPER_CAN_CONFIG["enabled"]` 设为 `true` 并选择 `interface/channel` 后，初始化会连接 CAN 并完成握手。协议没有位置/限位反馈，因此开合是定速定时动作，首次调试应降低转速和时长。
+按 [机械臂手动接口需求V2](机械臂手动接口需求V2.xlsx)「导航控制」页，夹爪和灯光共用一帧手动控制报文：`0x204`（标准帧 8 字节，20 ms 周期）的 Byte0 为夹爪指令（0x0 无效 / 0x1 张开 / 0x2 闭合 / 0x3 停止），Byte1 为灯光指令（0x0 关闭 / 0x1 打开），Byte2~7 预留；`0x3B7` 是同格式反馈。波特率 500 kbps，设备端使用 CAN FD（`CONTROL_CAN_CONFIG` 中仲裁域 500 kbps、数据域 5 Mbps）。
+
+开合行程时间在 `GRIPPER_CONFIG` 中配置，到时自动补发 0x3 停止；把 `CONTROL_CAN_CONFIG["enabled"]` 设为 `true` 并选择 `interface/channel` 后，初始化会连接 CAN 并开始 20 ms 周期发送。原来的 `0x001/0x301` 速度模式舵机协议和 MQTT→CAN 灯光网关已移除。现场自检用 `python scripts/_test_control_can.py`（张开/闭合/灯光）。
 
 ## 7. 验证
 

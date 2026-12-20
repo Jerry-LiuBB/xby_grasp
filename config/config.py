@@ -44,51 +44,40 @@ CAMERA_CONFIG = {
     "temporal_filter_delta": 20,
 }
 
-# The gripper is a single CAN servo motor driven in speed mode.  Verified on
-# site with the USBCANFD-200U (ZCANPRO): +10 RPM closes the fingers and
-# -10 RPM releases them.  There is no position/limit feedback in the supplied
-# protocol, so open/close runs for a fixed travel time and then commands
-# 0 RPM (the controller requires the 0 RPM stop ~1 s after closing to avoid
-# stalling the motor).
+# 机械臂手动接口需求V2（docs/机械臂手动接口需求V2.xlsx「导航控制」）把夹爪与
+# 灯光统一成一条 CAN 控制帧，不再使用 0x001/0x301 速度模式舵机协议。
+#   控制帧 0x204（8 字节，20 ms 周期，标准帧，Intel 小端）
+#     Byte0 夹爪：0x0 无效 / 0x1 张开 / 0x2 闭合 / 0x3 停止
+#     Byte1 灯光：0x0 关闭 / 0x1 打开
+#     Byte2~7 预留
+#   反馈帧 0x3B7 字节定义与上述一致
+# 协议没有位置/限位反馈，开合仍按时间估算，到时后自动补发 0x3 停止。
 GRIPPER_CONFIG = {
-    "open_speed_rpm": -10,
-    "close_speed_rpm": 10,
     "open_duration_s": 1.0,
     "close_duration_s": 1.0,
 }
 
-# CAN frames from docs/电机速度控制指令.xlsx.
-#   0x001  02 49 00  close IAP online update   -> 0x101 02 49 01
-#   0x001  02 30 02  enter speed mode          -> 0x101 02 30 01
-#   0x301  int32 LE  speed in 0.002 RPM units, cyclic every 20 ms
-#   0x501  feedback, printed/recorded for diagnostics
-# Arbitration 1 Mbps / data 5 Mbps means CAN FD must be enabled on the adapter.
-GRIPPER_CAN_CONFIG = {
+CONTROL_CAN_CONFIG = {
     "enabled": True,
-    # CAN backend: "zlgcan" uses the bundled zlgcan-driver (USBCANFD-200U,
-    # 64-bit zlgcan.dll under .pydeps_cam/zlgcan_library); "pcan"/"socketcan"
-    # etc. go through python-can's standard interfaces.
+    # 复用 ZLG USBCANFD-200U（设备端使用 CAN FD）：仲裁域 500 kbps，数据域 5 Mbps。
+    # "zlgcan" 走 .pydeps_cam 内的 zlgcan 驱动；其它值交给 python-can 标准接口。
     "interface": "zlgcan",
     "channel": 0,
     "device_type": 41,  # ZCAN_USBCANFD_200U
     "device_index": 0,
-    "bitrate": 1_000_000,
+    "bitrate": 500_000,
     "fd": True,
     "data_bitrate": 5_000_000,
     "resistance": 1,  # 120R terminal resistor on for the ZLG adapter
-    "command_id": 0x001,
-    "ack_id": 0x101,
-    "speed_id": 0x301,
-    "feedback_id": 0x501,
-    # 10 RPM is encoded as 0x00001388 (5000 decimal): 500 raw units per RPM.
-    "raw_per_rpm": 500.0,
-    "command_period_s": 0.02,
-    "handshake_timeout_s": 1.0,
-    "receive_timeout_s": 0.1,
-    # Keep sending 0 RPM for this long before closing the cyclic sender.
-    "stop_hold_s": 0.1,
-    # Extra python-can Bus keyword arguments, e.g. data timing/sample point.
+    "libpath": None,
     "bus_kwargs": {},
+    "control_id": 0x204,
+    "feedback_id": 0x3B7,
+    "command_period_s": 0.02,
+    "receive_timeout_s": 0.1,
+    "send_timeout_s": 0.1,
+    "gripper_codes": {"none": 0x0, "open": 0x1, "close": 0x2, "stop": 0x3},
+    "light_codes": {"off": 0x0, "on": 0x1},
 }
 
 # The 20261203 sample-can interface switches the arm tool-end power output to
@@ -108,20 +97,6 @@ SAMPLE_CAN_CONFIG = {
         "motor2_retract": {"duration_ms": 3000},
     },
     "operation_timeout_s": 10.0,
-}
-
-# Optional supplier MQTT-to-CAN gateway retained for the light device only;
-# the gripper no longer uses it.
-CAN_GATEWAY_CONFIG = {
-    "enabled": False,
-    "host": "127.0.0.1",
-    "port": 1883,
-    "username": None,
-    "password": None,
-    "keepalive_s": 30,
-    "light_command_topic": None,
-    "light_response_topic": None,
-    "response_timeout_s": 5.0,
 }
 
 CALIBRATION_CONFIG = {
