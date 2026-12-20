@@ -2,6 +2,7 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from .health import evaluate_health
 from .manual_motion import (
     load_joint_target,
     merge_mode_config,
@@ -19,6 +20,7 @@ try:
         CAMERA_CONFIG,
         CONTROL_CAN_CONFIG,
         GRASP_CONFIG,
+        HEALTH_CONFIG,
         MANUAL_JOINT_CONFIG,
         MODE_CONFIG,
         OBJECT_CONFIG,
@@ -26,7 +28,8 @@ try:
     )
 except ImportError:  # pragma: no cover - keep module importable outside project scripts
     CONTROL_CAN_CONFIG = {"enabled": False}
-    MANUAL_JOINT_CONFIG = {"target_file": ""}
+    HEALTH_CONFIG = {"required_devices": ["robot_arm", "camera"]}
+    MANUAL_JOINT_CONFIG = {"target_file": "", "section": None}
     CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
     GRASP_CONFIG = {}
     OBJECT_CONFIG = {}
@@ -297,6 +300,9 @@ class HardwareRecognitionRuntime:
         if "control_can" in self._device_errors:
             errors.setdefault("control_can", self._device_errors["control_can"])
         self._device_errors = errors
+        health = evaluate_health(
+            {"robot_arm": robot_ok, "camera": camera_ok, "gripper": gripper_ok}
+        )
         return {
             "robot_ok": robot_ok,
             "gripper_ok": gripper_ok,
@@ -305,6 +311,7 @@ class HardwareRecognitionRuntime:
             "sample_can_ok": sample_can_ok,
             "global_camera_ok": self._global_camera is not None,
             "light_ok": light_ok,
+            "health": health,
             "errors": errors,
         }
 
@@ -388,7 +395,9 @@ class HardwareRecognitionRuntime:
 
         target_source = "request"
         if joints is None:
-            target, error = load_joint_target(MANUAL_JOINT_CONFIG.get("target_file"))
+            target, error = load_joint_target(
+                MANUAL_JOINT_CONFIG.get("target_file"), MANUAL_JOINT_CONFIG.get("section")
+            )
             if error:
                 return {**error, "mode": self.operation_mode}
             joints = target["joints"]
@@ -676,24 +685,30 @@ class HardwareRecognitionRuntime:
         if command == "initialize":
             self._stop_manual_motion()
             result = self.initialize()
-            required_ok = all(
+            health = result.get("health") or evaluate_health(
+                {
+                    "robot_arm": result["robot_ok"],
+                    "camera": result["camera_ok"],
+                    "gripper": result["gripper_ok"],
+                }
+            )
+            accepted = bool(health["required_ok"])
+            all_ok = all(
                 result[key] for key in ("robot_ok", "gripper_ok", "camera_ok", "detector_ok")
             )
-            # Manual jog only needs the arm.  Missing optional devices
-            # (camera/gripper) keep the system usable for manual control
-            # instead of blocking it with a fault state.
-            self.system_state = "fault" if not result["robot_ok"] else "idle"
+            self.system_state = "idle" if accepted else "fault"
+            failed = ", ".join(health["failed"])
             return {
-                "accepted": result["robot_ok"],
+                "accepted": accepted,
                 "command": command,
                 "status": self.system_state,
                 "mode": self.operation_mode,
-                "code": "ok" if required_ok else "init_incomplete" if result["robot_ok"] else "init_failed",
+                "code": "ok" if all_ok else "init_incomplete" if accepted else "init_failed",
                 "message": (
                     "hardware initialized"
-                    if required_ok
-                    else "hardware init incomplete; manual jog available" if result["robot_ok"]
-                    else "robot arm connect failed"
+                    if all_ok
+                    else f"required device unavailable: {failed}" if failed
+                    else "hardware init incomplete; manual jog available"
                 ),
                 "devices": result,
                 "parameters": parameters,
@@ -859,8 +874,25 @@ class HardwareRecognitionRuntime:
             joints = None
             pose = None
 
+        health = evaluate_health(
+            {
+                "robot_arm": self._robot_connected and "robot_arm" not in self._device_errors,
+                "camera": self._camera is not None and "depth_camera" not in self._device_errors,
+                "gripper": self._gripper_connected and "gripper" not in self._device_errors,
+            }
+        )
+        # 整体状态按配置的必需设备清单推导：必需设备掉线时对外报告 fault，
+        # 未列入清单的设备异常只体现在 device_errors 中。
+        system_state = self.system_state
+        if (
+            health["required_devices"]
+            and not health["required_ok"]
+            and system_state not in ("offline", "emergency_stop")
+        ):
+            system_state = "fault"
+
         return {
-            "system_state": self.system_state,
+            "system_state": system_state,
             "operation_mode": self.operation_mode,
             "current_task_id": self.current_task_id,
             "current_joints": list(self.current_joints),
@@ -928,6 +960,7 @@ class HardwareRecognitionRuntime:
                 },
             },
             "device_errors": dict(self._device_errors),
+            "health": health,
         }
 
     # ------------------------------------------------------------------

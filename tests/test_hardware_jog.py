@@ -118,7 +118,10 @@ class ManualJointMoveTests(unittest.TestCase):
                     {"target_joints_deg": [7, 8, 9, 10, 11, 12], "speed_percent": 5},
                     handle,
                 )
-            with mock.patch.dict(hardware_runtime.MANUAL_JOINT_CONFIG, {"target_file": path}):
+            with mock.patch.dict(
+                hardware_runtime.MANUAL_JOINT_CONFIG,
+                {"target_file": path, "section": None},
+            ):
                 response = runtime.manual_joint_move(None)
                 self.assertTrue(response["accepted"])
                 self.assertEqual(response["target_source"], "file")
@@ -129,7 +132,10 @@ class ManualJointMoveTests(unittest.TestCase):
     def test_missing_target_file_reports_error(self):
         runtime, _ = runtime_with_fake_robot()
         missing = os.path.join(tempfile.gettempdir(), "no_such_joint_targets.json")
-        with mock.patch.dict(hardware_runtime.MANUAL_JOINT_CONFIG, {"target_file": missing}):
+        with mock.patch.dict(
+            hardware_runtime.MANUAL_JOINT_CONFIG,
+            {"target_file": missing, "section": None},
+        ):
             response = runtime.manual_joint_move(None)
         self.assertFalse(response["accepted"])
         self.assertEqual(response["code"], "target_file_missing")

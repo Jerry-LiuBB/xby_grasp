@@ -86,7 +86,9 @@ class MockRecognitionRuntime:
 
         target_source = "request"
         if joints is None:
-            target, error = load_joint_target(MANUAL_JOINT_CONFIG.get("target_file"))
+            target, error = load_joint_target(
+                MANUAL_JOINT_CONFIG.get("target_file"), MANUAL_JOINT_CONFIG.get("section")
+            )
             if error:
                 return {**error, "mode": self.operation_mode}
             joints = target["joints"]

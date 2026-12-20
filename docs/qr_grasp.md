@@ -196,7 +196,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_B
 
 ### 6.1 手动关节与点动
 
-`down/manual/joint/request` 下发六个关节的绝对目标角（`joints`、`joint_unit` 默认 `deg`、`speed_percent` 1~30、`blend_radius_percent` 0~100）。请求不带 `joints` 时，服务端读取参数文件 `config/manual_joint_targets.json`（`{"target_joints_deg": [...], "speed_percent": 10, "blend_radius_percent": 0}`），每次请求都会重新读文件，运行中改完即时生效；文件缺失/格式错误返回 `target_file_missing`、`target_file_invalid`、`target_file_error`，响应里的 `target_source` 标明目标来自 `request` 还是 `file`。该接口在后台线程执行阻塞 `movej`，`up/manual/joint/response` 立即返回 `accepted`/`robot_result=accepted`，实际完成或失败通过 `up/event` 的 `manual_motion_completed` 通知（`status` 为 `completed`/`failed`）。它与拨杆点动是两条独立链路：下发目标角会先停掉正在运行的点动；绝对运动执行中收到点动会立即中止该运动并把控制权交给拨杆。
+`down/manual/joint/request` 下发六个关节的绝对目标角（`joints`、`joint_unit` 默认 `deg`、`speed_percent` 1~30、`blend_radius_percent` 0~100）。请求不带 `joints` 时，服务端读取 `config/system.json` 的 `manual_joint` 段（`{"target_joints_deg": [...], "speed_percent": 10, "blend_radius_percent": 0}`），每次请求都会重新读文件，运行中改完即时生效；文件缺失/格式错误返回 `target_file_missing`、`target_file_invalid`、`target_file_error`，响应里的 `target_source` 标明目标来自 `request` 还是 `file`。该接口在后台线程执行阻塞 `movej`，`up/manual/joint/response` 立即返回 `accepted`/`robot_result=accepted`，实际完成或失败通过 `up/event` 的 `manual_motion_completed` 通知（`status` 为 `completed`/`failed`）。它与拨杆点动是两条独立链路：下发目标角会先停掉正在运行的点动；绝对运动执行中收到点动会立即中止该运动并把控制权交给拨杆。
 
 `down/manual/joint/jog/request` 是拨杆点动：仅 `manual` 模式接受。`directions` 长度固定为 6，取值 `increase/hold/decrease`，对应关节 1~6 的拨杆位置：朝上角度增大、朝下角度减小、居中保持；拨杆全部回中（全 `hold`）时立即停止。每个关节角速度 = `manual_jog_deg_per_s_per_percent × speed_percent`，默认 `0.2°/s/%`，即 speed=10 时约 2°/s、speed=30 时约 6°/s；`manual_jog_period_s` 控制步进周期，`manual_jog_max_step_deg` 限制单步角度。
 

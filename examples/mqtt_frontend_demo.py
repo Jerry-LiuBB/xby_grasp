@@ -36,7 +36,7 @@ def main() -> None:
         ],
         default="recognize",
     )
-    parser.add_argument("--joints", nargs=6, type=float, help="Six joint targets for manual_joint; omit to use config/manual_joint_targets.json")
+    parser.add_argument("--joints", nargs=6, type=float, help="Six joint targets for manual_joint; omit to use the manual_joint section of config/system.json")
     parser.add_argument(
         "--directions",
         nargs=6,
@@ -86,7 +86,7 @@ def main() -> None:
         }
         if args.joints is not None:
             payload["joints"] = args.joints
-        # 不带 joints 时服务端读取 config/manual_joint_targets.json
+        # 不带 joints 时服务端读取 config/system.json 的 manual_joint 段
     elif args.task == "manual_jog":
         topic = topics.manual_jog_request
         payload = {

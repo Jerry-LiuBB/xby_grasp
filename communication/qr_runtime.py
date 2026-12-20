@@ -10,6 +10,7 @@ import time
 import numpy as np
 
 from communication.hardware_runtime import HardwareRecognitionRuntime
+from communication.health import evaluate_health
 from utils.qr_grasp import (DEFAULT_QR_CONFIG, camera_marker_in_base, load_config, plan_grasp,
                             read_robot_pose, sdk_pose_from_tcp, validate_motion_config)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform
@@ -87,8 +88,11 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
         self._device_errors.update(errors)
         # Recognition is possible without an online gripper. Actual grasp has
         # additional mandatory calibration and motion checks.
+        health = evaluate_health(
+            {"robot_arm": robot_ok, "camera": camera_ok, "gripper": gripper_ok}
+        )
         return {"robot_ok": robot_ok, "camera_ok": camera_ok, "detector_ok": True,
-                "gripper_ok": gripper_ok, "errors": errors}
+                "gripper_ok": gripper_ok, "health": health, "errors": errors}
 
     def _guard(self, started=None, deadline_ms=None):
         if self._cancel.is_set():
@@ -116,12 +120,27 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
             if self.current_task_id:
                 return {"accepted": False, "code": "task_busy"}
             result = self.initialize()
-            accepted = result["robot_ok"] and result["camera_ok"]
+            health = result.get("health") or evaluate_health(
+                {
+                    "robot_arm": result["robot_ok"],
+                    "camera": result["camera_ok"],
+                    "gripper": result["gripper_ok"],
+                }
+            )
+            accepted = bool(health["required_ok"])
             self.system_state = "idle" if accepted else "fault"
             if accepted:
                 self._cancel.clear()
                 self._abort_reason = None
-            return {"accepted": accepted, "command": command, "code": "ok" if accepted else "init_failed", "devices": result}
+            payload = {
+                "accepted": accepted,
+                "command": command,
+                "code": "ok" if accepted else "init_failed",
+                "devices": result,
+            }
+            if not accepted:
+                payload["message"] = "required device unavailable: " + ", ".join(health["failed"])
+            return payload
         if command in ("emergency_stop", "stop", "pause"):
             self.stop_manual_jog()
             if getattr(self, "_sample_can", None) is not None:

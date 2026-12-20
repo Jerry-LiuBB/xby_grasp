@@ -1,11 +1,12 @@
 # 目标识别模块 MQTT 后端服务交付文档
 
-版本：V1.1  
+版本：V1.2  
 日期：2026-12-20  
 交付形态：独立后端服务（客户通过 MQTT 接口调用）  
 服务入口：`scripts/run_mqtt_service.py`
 
-> V1.1 更新（2026-12-20）：夹爪与灯光改为手动接口 0x204 CAN 帧；手动关节绝对运动改为异步独立链路，支持从参数文件读取目标角。详见 1.3 与文末变更摘要。
+> V1.2 更新（2026-12-20）：全部参数集中到 `config/system.json`；系统整体状态可按需从机械臂 / 相机 / 夹爪中配置必需设备。  
+> V1.1 更新（2026-12-20）：夹爪与灯光改为手动接口 0x204 CAN 帧；手动关节绝对运动改为异步独立链路，支持从参数文件读取目标角。
 
 ---
 
@@ -73,8 +74,26 @@
 
 - `down/manual/joint/request` 在后台线程执行阻塞 `movej`，响应立即返回 `accepted`，完成/失败通过 `up/event` 的 `manual_motion_completed` 通知；
 - 与摇杆点动彻底解耦：下发目标角会先停正在运行的点动；绝对运动执行中收到点动会立即中止该运动并交给拨杆接管；不再返回 `jog_busy`；
-- 请求可省略 `joints`，此时目标角从参数文件 `config/manual_joint_targets.json` 读取，现场改文件即时生效，无需重启；
+- 请求可省略 `joints`，此时目标角从 `config/system.json` 的 `manual_joint` 段读取，现场改文件即时生效，无需重启；
 - `stop` / `pause` / `emergency_stop` / `reset` 都会中止进行中的绝对运动。
+
+### 1.4 V1.2 更新说明（2026-12-20）
+
+#### 1.4.1 全部参数集中到 `config/system.json`
+
+- 原来分散在 `config/config.py` 的机械臂、相机、夹爪、CAN、MQTT、模式、手动、物体、抓取、标定、算法与训练参数，全部迁移到单一文件 `config/system.json`，按段组织；
+- `config/config.py` 改为加载器，继续导出 `ROBOT_CONFIG`、`CAMERA_CONFIG` 等常量，各模块导入方式不变；
+- 路径类字段写相对项目根目录的路径（如 `models/model_final.pth`），加载时自动展开为绝对路径，便于换机部署；
+- 修改 `system.json` 后重启服务生效；`manual_joint` 段例外（每次请求重读，热生效）；
+- `config/manual_joint_targets.json` 已删除，目标角并入 `system.json` 的 `manual_joint` 段；
+- 二维码手眼标定仍保存在 `config/qr_grasp.local.json`（由标定流程生成/覆写），不并入主配置。
+
+#### 1.4.2 系统整体状态可按设备配置
+
+- 新增 `health` 段，`required_devices` 可选 `robot_arm` / `camera` / `gripper`；
+- 列入清单的设备任一异常时，`up/status.system_state` 报 `fault`，并在 `health.required_ok` / `health.failed` 中体现；
+- 未列入清单的设备异常只写入 `device_errors`，不影响整体状态（例如现场不接夹爪时仍可判定为就绪）；
+- `control initialize` 的 `accepted` 按同一清单判定，避免"必需设备缺失但返回成功"的模糊状态。
 
 ---
 
@@ -97,8 +116,9 @@
 | `communication/sample_can.py` | 采样罐动作执行（机械臂工具端 24 V 脉冲） |
 | `communication/control_can.py` | 0x204 手动控制 CAN（夹爪 Byte0 / 灯光 Byte1 共用一帧，0x3B7 反馈） |
 | `robot/`、`camera/`、`gripper/`、`vision/`、`utils/` | 设备封装、RealSense 相机、夹爪、二维码位姿检测、标定与几何工具 |
-| `config/config.py` | 全部设备与运行配置 |
-| `config/manual_joint_targets.json` | 手动关节绝对运动的目标角参数文件（请求不带 `joints` 时读取，可现场编辑） |
+| `config/system.json` | 唯一参数文件：机械臂、相机、夹爪、CAN、MQTT、模式、手动、健康判定、算法与训练参数 |
+| `config/config.py` | 加载 `system.json` 并导出为模块常量（含相对路径展开） |
+| `communication/health.py` | 按 `health.required_devices` 推导系统整体状态 |
 | `config/qr_grasp.example.json` | 二维码标定配置模板（现场需复制为 `config/qr_grasp.local.json` 并填入实测标定） |
 | `scripts/grasp_preview_app.py` | 操作员验证的识别抓取管线（也是抓取几何常量所在处） |
 | `scripts/auto_grasp.py` | 识别/逆解等基础函数 |
@@ -147,7 +167,9 @@ cd lora_grasp
 pip install -r requirements-qr.txt
 ```
 
-### 4.2 配置设备参数（`config/config.py`）
+### 4.2 配置设备参数（`config/system.json`）
+
+V1.2 起所有可配置参数集中在 `config/system.json`，`config/config.py` 只负责加载并导出为 `ROBOT_CONFIG` 等常量。路径类字段（键名以 `_path`/`_dir`/`_file` 结尾）写相对项目根目录的路径，加载时自动展开。
 
 按现场修改：
 
@@ -161,7 +183,8 @@ pip install -r requirements-qr.txt
 3. `CONTROL_CAN_CONFIG`：现场 CAN 适配器通道、位速率等，默认已按 USBCANFD-200U 配置；夹爪与灯光共用该设备，不使用夹爪/灯光时将 `enabled` 设为 `false`。
 4. `SAMPLE_CAN_CONFIG`：采样罐动作电平类型与脉宽，默认 24 V 脉冲、各动作脉宽按 20261203 协议。
 5. `MODE_CONFIG`：手动模式速度上限（默认 30%）、点动周期与角速度系数。
-6. `MANUAL_JOINT_CONFIG` + `config/manual_joint_targets.json`：手动关节绝对运动的目标角（度）、速度与 blend，请求不带 `joints` 时读取；每次请求重新读文件，改完立即生效。
+6. `manual_joint` 段：手动关节绝对运动的目标角（度）、速度与 blend，请求不带 `joints` 时读取；每次请求重新读文件，改完立即生效。
+7. `health` 段：`required_devices` 选择系统整体状态由哪些设备决定（`robot_arm` / `camera` / `gripper`，见 4.5）。
 
 ### 4.3 配置并完成二维码标定（`config/qr_grasp.local.json`）
 
@@ -179,7 +202,21 @@ Copy-Item config/qr_grasp.example.json config/qr_grasp.local.json
 
 ### 4.4 参数配置接口可调项
 
-前端可通过 `down/config/get` / `down/config/set` 调整的键（见 `communication/module_config.py`）：识别置信度、搜索策略、抓取偏移/速度、任务默认超时 `task.default_timeout_ms`、光源最大亮度等。相机/标定/机械臂底层参数不向前端开放。手动关节目标角不走 MQTT 配置，而是 `config/manual_joint_targets.json`（见 7.5）。
+前端可通过 `down/config/get` / `down/config/set` 调整的键（见 `communication/module_config.py`）：识别置信度、搜索策略、抓取偏移/速度、任务默认超时 `task.default_timeout_ms`、光源最大亮度等。相机/标定/机械臂底层参数不向前端开放。手动关节目标角不走 MQTT 配置，而是 `config/system.json` 的 `manual_joint` 段（见 7.5）。
+
+### 4.5 系统状态判定（`health` 段）
+
+```json
+"health": {
+  "required_devices": ["robot_arm", "camera"]
+}
+```
+
+- `required_devices` 可选值：`robot_arm`、`camera`、`gripper`，任一未知名称会被忽略；
+- 列入清单的设备任一异常：`up/status.system_state` 报 `fault`，`health.required_ok=false`，`health.failed` 列出失败设备；
+- 未列入清单的设备异常只写入 `device_errors`，不影响整体状态（例如夹爪不接时可只要求机械臂与相机）；
+- `control initialize` 的 `accepted` 同样按该清单判定：全部必需设备就绪才返回 `accepted=true` 并进入 `idle`，否则进入 `fault`；
+- 修改后需重启服务生效（`manual_joint` 段除外）。
 
 ---
 
@@ -250,7 +287,7 @@ python scripts/mqtt_test_app.py --broker-host 127.0.0.1
 4. 确认模式为 `auto`（默认）。若当前为 `manual`，先发 `down/mode/set` 切回 `auto`。
 5. 下发识别任务验证二维码识别（`task_id` 自定，`target_id` 为码内容 `CAN_A` / `CAN_B`；不传则用配置默认目标）。
 6. 确认现场标定和位姿后下发抓取任务。
-7. 手动/运维接口按需使用：模式切换、手动关节（默认读取 `config/manual_joint_targets.json`，也可在请求里带 `joints`）、摇杆点动、采样罐动作、配置查询、光源控制。手动关节的应答只表示已接受，完成结果看 `up/event` 的 `manual_motion_completed`。
+7. 手动/运维接口按需使用：模式切换、手动关节（默认读取 `config/system.json` 的 `manual_joint` 段，也可在请求里带 `joints`）、摇杆点动、采样罐动作、配置查询、光源控制。手动关节的应答只表示已接受，完成结果看 `up/event` 的 `manual_motion_completed`。
 
 自检示例命令（使用仓库自带模拟前端）：
 
@@ -368,7 +405,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 
 #### 7.5.1 绝对关节运动 `down/manual/joint/request`
 
-请求（省略 `joints` 时读取 `config/manual_joint_targets.json`）：
+请求（省略 `joints` 时读取 `config/system.json` 的 `manual_joint` 段）：
 
 ```json
 {
@@ -453,6 +490,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 - `operation_mode`：`auto` / `manual`；
 - `current_task_id`、`current_joints`（6 关节角度，deg）；
 - `devices`：`depth_camera`（online/state，彩色分辨率）、`robot_arm`（online/initialized/enabled/motion_state/fault）、`gripper`（online/state/fault）、`light`；
+- `health`：`required_devices`（配置的必需设备）、`required_ok`（是否全部就绪）、`failed`（失败设备列表），整体 `system_state` 按该清单推导；
 - `algorithms`：`recognition.model = "qr_code"`，`localization.state = configured/uncalibrated`，`fusion.state = not_used`；
 - `qr_calibration_version`、`qr_profiles`（各罐型 `size_verified` / `calibrated`）；
 - `capabilities.automatic_grasp` 由 `qr_grasp.local.json` 的 `motion.enabled` 决定。
@@ -478,7 +516,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 5. **重复消息**：服务对重复 `task_id` 的 QoS1 重发做幂等保护；前端重试请使用新的 `task_id`，或先查询任务状态/结果。
 6. **断线**：MQTT 断开会触发运行中异步任务停止（`stop`）。重连后前端应主动发 `down/status/get` 刷新状态。
 7. **重启**：重启会清除内存中的任务结果缓存，需重新 `initialize`。
-8. **手动目标角**：直接编辑 `config/manual_joint_targets.json` 即可，下一次 `down/manual/joint/request` 立即生效，无需重启服务（每次请求都会重新读文件）。
+8. **手动目标角**：直接编辑 `config/system.json` 的 `manual_joint` 段即可，下一次 `down/manual/joint/request` 立即生效，无需重启服务（每次请求都会重新读文件）。
 
 ---
 
@@ -496,7 +534,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | 抓取成功但 `gripper_result=not_closed` | CAN 夹爪未连接或适配器异常 | 检查 `CONTROL_CAN_CONFIG.enabled`、USBCANFD-200U 连接和 zlgcan 驱动、CAN 总线供电 |
 | `sample_can` 返回 `device_not_connected` | 采样罐执行机构未就绪（依赖机械臂工具端供电） | 确认机械臂连接；核对 `SAMPLE_CAN_CONFIG` |
 | 手动运动/点动被拒绝 | 非手动模式、急停/故障、速度超限、关节数不对、`reset_required` | 按错误码提示处理；`hold` 全部回中停止点动；故障态需重新 `initialize` |
-| 手动关节返回 `target_file_missing` / `target_file_invalid` | 参数文件不存在、JSON 语法错误或 `target_joints_deg` 不是 6 元数组 | 检查 `config/manual_joint_targets.json`，或请求里显式带 `joints` |
+| 手动关节返回 `target_file_missing` / `target_file_invalid` | 参数文件不存在、JSON 语法错误或 `target_joints_deg` 不是 6 元数组 | 检查 `config/system.json` 的 `manual_joint` 段，或请求里显式带 `joints` |
 | 手动关节返回 `motion_preempted` / `motion_timeout` | 运动被新指令或点动接管，或 `timeout_ms` 内未到位后被停机 | 抢占属正常行为；超时需检查目标角是否超出关节限位、机械臂是否被遮挡、`speed_percent` 是否过低 |
 | 提示 `unknown_target_id` | `target_id` 不在 `qr_grasp.local.json` 的 `cans` 中 | 使用 `CAN_A` / `CAN_B` 等已配置码内容 |
 
@@ -530,7 +568,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 7. `--vision model` 模型路径需要 Detectron2、权重文件等 `requirements.txt` 依赖，非本次二维码交付主路径。
 8. `docs/qr_grasp.md` 第 6 节中关于 `plan_grasp` 的旧描述对应旧管线；以本交付文档和 `QRPreviewRuntime` 代码为准。
 9. 手动关节绝对运动只做参数校验（关节数、速度、单位、blend），不做关节限位与自碰撞规划；`block` 字段不再改变响应时序，完成/失败一律以 `up/event` 的 `manual_motion_completed` 为准。
-10. `config/manual_joint_targets.json` 当前只保存一套目标姿态；如需多套命名姿态，需要再扩展（现有协议未定义 `pose_name`）。
+10. `config/system.json` 的 `manual_joint` 段当前只保存一套目标姿态；如需多套命名姿态，需要再扩展（现有协议未定义 `pose_name`）。
 
 ---
 
@@ -567,7 +605,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | `communication/mock_runtime.py` | 同步支持目标文件与 `target_source`，响应时序与硬件运行时一致 |
 | `communication/qr_runtime.py` | 初始化时一并连接灯光 CAN；手动关节门禁放行 `manual_moving`（支持新目标抢占） |
 | `config/config.py` | 新增 `CONTROL_CAN_CONFIG`、`MANUAL_JOINT_CONFIG`；删除 `GRIPPER_CAN_CONFIG`、`CAN_GATEWAY_CONFIG` |
-| `config/manual_joint_targets.json` | 新增：手动关节目标角参数文件（现场可编辑） |
+| `config/manual_joint_targets.json` | 新增：手动关节目标角参数文件（V1.2 已并入 `system.json` 的 `manual_joint` 段） |
 | `communication/gripper_can.py`、`communication/can_gateway.py` | 删除（旧速度模式舵机协议、MQTT→CAN 灯光网关） |
 | `scripts/_test_control_can.py` | 新增：0x204 夹爪/灯光现场自检（替代原 `_test_gripper_can.py`） |
 | `tests/test_can_gripper.py`、`tests/test_hardware_jog.py` | 新增/重写 CAN 帧、夹爪指令、异步绝对运动、链路接管与目标文件用例（全套 40 项通过） |
@@ -587,4 +625,34 @@ python examples/mqtt_frontend_demo.py --task manual_joint
 
 # 手动关节：临时指定目标
 python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
+```
+
+---
+
+## 附：V1.2 代码变更摘要（2026-12-20）
+
+| 文件 | 变更 |
+| --- | --- |
+| `config/system.json` | 新增：唯一参数文件，合并原 `config/config.py` 全部常量并新增 `health`、`manual_joint` 段 |
+| `config/config.py` | 改为加载器：读取 `system.json`、展开相对路径、导出同名常量 |
+| `config/manual_joint_targets.json` | 删除，内容并入 `system.json` 的 `manual_joint` 段（仍为每次请求热读取） |
+| `communication/health.py` | 新增：按 `required_devices` 评估整体健康度 |
+| `communication/hardware_runtime.py` | `initialize` 的 `accepted` 改按必需设备清单判定；`status` 增加 `health` 并据此推导 `system_state`；手动目标角改读 `system.json` |
+| `communication/qr_runtime.py` | `initialize` 改按必需设备清单判定，失败时返回 `required device unavailable: ...` |
+| `communication/mock_runtime.py` | 同步目标角读取方式（`system.json` + `manual_joint` 段） |
+| `examples/mqtt_frontend_demo.py` | `--joints` 省略时走 `system.json` 的 `manual_joint` 段 |
+| `tests/test_config_health.py` | 新增：参数文件加载、路径展开、必需设备清单与状态推导用例（全套 48 项通过） |
+| `README.md`、`docs/qr_grasp.md` | 同步单参数文件与健康判定说明 |
+
+### V1.2 现场自检命令
+
+```powershell
+# 参数文件与健康判定单元测试
+python -m unittest tests.test_config_health -v
+
+# 只改参数文件后重启服务生效（manual_joint 段除外）
+python scripts/run_mqtt_service.py --runtime hardware --vision qr --qr-config config/qr_grasp.local.json
+
+# 验证整体状态：把 health.required_devices 改为 ["robot_arm","camera","gripper"]，
+# 不接夹爪启动后 down/status/get 应看到 system_state=fault、health.failed=["gripper"]
 ```

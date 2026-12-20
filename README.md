@@ -2,7 +2,7 @@
 
 使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，二维码贴在罐体右侧支架外平面；相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
 
-MQTT 后端服务交付以 [交付文档_MQTT后端服务_v1.1.md](docs/交付文档_MQTT后端服务_v1.1.md) 为准，本文档与其冲突之处以交付文档为准。
+MQTT 后端服务交付以 [交付文档_MQTT后端服务_v1.2.md](docs/交付文档_MQTT后端服务_v1.2.md) 为准，本文档与其冲突之处以交付文档为准。
 
 二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。仓库中的 `config/qr_grasp.example.json` 是没有实测标定的模板，现场必须先生成 `config/qr_grasp.local.json` 并完成手眼标定后，才能正常识别和抓取。
 
@@ -148,7 +148,13 @@ pip install pyrealsense2
 ## 配置说明
 
 ### 配置文件路径
-`config/config.py`
+`config/system.json` —— 所有可配置参数集中在该文件（机械臂、相机、夹爪、CAN、MQTT、模式、手动、健康判定、算法与训练参数）。
+
+`config/config.py` 已改为加载器：读取 `config/system.json` 并把各段导出为 `ROBOT_CONFIG`、`CAMERA_CONFIG` 等常量，业务代码的导入方式不变。路径类字段（键名以 `_path`/`_dir`/`_file` 结尾）写相对项目根目录的路径，加载时自动展开为绝对路径。
+
+修改 `system.json` 后需重启服务生效；例外是 `manual_joint` 段（手动关节目标角），每次请求都会重新读取，改完即时生效。
+
+二维码手眼标定仍保存在独立的 `config/qr_grasp.local.json`（由标定流程生成/覆写），`system.json` 不包含该文件内容。
 
 ### 主要配置项
 
@@ -342,7 +348,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 # 切换到手动模式，然后低速逐关节运动（速度百分比可用 --speed 调整）
 python examples/mqtt_frontend_demo.py --task set_manual
 python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
-# 省略 --joints 时读取参数文件 config/manual_joint_targets.json（改文件即时生效，无需重启）
+# 省略 --joints 时读取 config/system.json 的 manual_joint 段（改文件即时生效，无需重启）
 python examples/mqtt_frontend_demo.py --task manual_joint
 # 绝对关节指令是独立链路：应答只表示已接受，完成/失败由 up/event 的 manual_motion_completed 通知；
 # 下发新目标会自动停掉正在运行的点动，运动中途收到点动会中断绝对运动并交给拨杆接管
@@ -376,7 +382,7 @@ python scripts/run_grasp_once_camera.py --qr-config config\qr_grasp.local.json -
 
 接口与交付细节见：
 
-- [交付文档_MQTT后端服务_v1.1.md](docs/交付文档_MQTT后端服务_v1.1.md)
+- [交付文档_MQTT后端服务_v1.2.md](docs/交付文档_MQTT后端服务_v1.2.md)
 - [MQTT接口通信协议_V0.3.md](../docs/MQTT接口通信协议_V0.3.md)
 - [MQTT接口通信协议（20261203新增）.pdf](docs/MQTT接口通信协议（20261203新增）.pdf)
 
@@ -582,7 +588,8 @@ DETECTRON2_CONFIG = {
 ```
 lora_grasp/
 ├── config/
-│   ├── config.py              # 设备与运行配置
+│   ├── system.json            # 唯一参数文件：设备、MQTT、模式、健康判定、算法等
+│   ├── config.py              # 加载 system.json 并导出为模块常量
 │   ├── qr_grasp.example.json  # 二维码标定配置模板
 │   └── qr_grasp.local.json    # 现场标定配置（本地生成，不提交 Git）
 ├── communication/
@@ -592,6 +599,7 @@ lora_grasp/
 │   ├── hardware_runtime.py    # 通用硬件运行时（手动运动/点动/采样罐/状态）
 │   ├── mock_runtime.py        # 无硬件 Mock 运行时
 │   ├── manual_motion.py       # 模式切换与手动运动校验
+│   ├── health.py              # 按必需设备清单推导系统整体状态
 │   ├── module_config.py       # 运行期参数配置
 │   ├── sample_can.py          # 采样罐 24 V 脉冲执行
 │   └── control_can.py         # 0x204 手动控制 CAN（夹爪 + 灯光共用）
@@ -622,7 +630,7 @@ lora_grasp/
 ├── tools/
 │   └── label_tool.py          # 数据标注工具
 ├── docs/
-│   ├── 交付文档_MQTT后端服务_v1.1.md
+│   ├── 交付文档_MQTT后端服务_v1.2.md
 │   ├── qr_grasp.md
 │   ├── MQTT接口通信协议_V0.3.md
 │   └── MQTT接口通信协议（20261203新增）.pdf
@@ -635,8 +643,16 @@ lora_grasp/
 
 ### 各模块功能
 
-#### config/config.py
-管理所有配置参数，包括机器人、相机、夹爪、标定、物体尺寸、检测模型、训练参数等配置。
+#### config/system.json
+唯一参数文件，按段组织全部可配置参数：`robot`、`camera`、`gripper`、`control_can`、`sample_can`、`calibration`、`object`、`grasp`、`mode`、`manual_joint`、`health`、`detectron2`、`train`、`debug`、`hole_keypoint`、`hole_grasp`、`mqtt`。`config/config.py` 只负责加载与路径展开。
+
+#### 系统状态判定（health 段）
+```json
+"health": {
+  "required_devices": ["robot_arm", "camera"]
+}
+```
+`required_devices` 可填 `robot_arm` / `camera` / `gripper`：列入的设备任一异常，`up/status` 的 `system_state` 报 `fault` 且 `health.required_ok=false`；未列入的设备异常只记录在 `device_errors` 中，不影响整体状态。`initialize` 的 `accepted` 也按该清单判定。
 
 #### camera/realsense_camera.py
 封装 RealSense D435 相机操作，提供：
@@ -780,7 +796,7 @@ gripper.stop()       # 立即发 0x3
 
 ## 故障排除
 
-MQTT/二维码服务的完整故障排查（Broker 连接、`initialize` 失败、`mode_mismatch`、`gripper_result=not_closed` 等）见 [交付文档_MQTT后端服务_v1.1.md](docs/交付文档_MQTT后端服务_v1.1.md) 第 10 节。
+MQTT/二维码服务的完整故障排查（Broker 连接、`initialize` 失败、`mode_mismatch`、`gripper_result=not_closed` 等）见 [交付文档_MQTT后端服务_v1.2.md](docs/交付文档_MQTT后端服务_v1.2.md) 第 10 节。
 
 
 ### 相机连接问题

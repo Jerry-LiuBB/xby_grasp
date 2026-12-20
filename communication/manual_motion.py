@@ -99,12 +99,14 @@ def validate_manual_motion_allowed(operation_mode, system_state):
     return None
 
 
-def load_joint_target(path):
-    """Read the manual joint target file.
+def load_joint_target(path, section=None):
+    """Read the manual joint target.
 
     Returns (target, error_payload) where target is
-    {"joints": [...], "speed": int|None, "blend_radius": int|None}.  The file
-    is re-read on every request so it can be edited while the service runs.
+    {"joints": [...], "speed": int|None, "blend_radius": int|None}.  ``section``
+    selects a sub-object of the file (the single system.json keeps it under
+    "manual_joint").  The file is re-read on every request so it can be edited
+    while the service runs.
     """
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -122,6 +124,8 @@ def load_joint_target(path):
             "message": f"failed to read {path}: {exc}",
         }
 
+    if section:
+        data = data.get(section) if isinstance(data, dict) else None
     if not isinstance(data, dict):
         return None, {
             "accepted": False,
