@@ -3,6 +3,7 @@ import time
 from typing import Any, Dict, Optional
 
 from .manual_motion import (
+    load_joint_target,
     merge_mode_config,
     validate_jog_command,
     validate_manual_joint_command,
@@ -18,12 +19,14 @@ try:
         CAMERA_CONFIG,
         CONTROL_CAN_CONFIG,
         GRASP_CONFIG,
+        MANUAL_JOINT_CONFIG,
         MODE_CONFIG,
         OBJECT_CONFIG,
         SAMPLE_CAN_CONFIG,
     )
 except ImportError:  # pragma: no cover - keep module importable outside project scripts
     CONTROL_CAN_CONFIG = {"enabled": False}
+    MANUAL_JOINT_CONFIG = {"target_file": ""}
     CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
     GRASP_CONFIG = {}
     OBJECT_CONFIG = {}
@@ -85,7 +88,8 @@ class HardwareRecognitionRuntime:
         self._gripper_connected = False
         self._control_can = control_can
         self._control_can_connected = False
-        self._pending_manual_motion: Optional[Dict[str, Any]] = None
+        self._manual_move: Optional[Dict[str, Any]] = None
+        self._manual_move_thread: Optional[threading.Thread] = None
         self._jog: Optional[Any] = None
         self._sample_can: Optional[Any] = None
         self._sample_can_connected = False
@@ -372,22 +376,32 @@ class HardwareRecognitionRuntime:
         blend_radius: Any = None,
         block: Any = True,
     ) -> Dict[str, Any]:
+        """下发绝对关节目标；与拨杆点动相互独立，立即接管当前运动。
+
+        目标角在后台线程里用阻塞 movej 执行，接口立即返回 accepted，完成或
+        失败通过 up/event 的 manual_motion_completed 通知，避免阻塞 MQTT
+        回调线程（否则运动期间急停和点动都无法被处理）。
+        """
         error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
         if error:
             return error
+
+        target_source = "request"
+        if joints is None:
+            target, error = load_joint_target(MANUAL_JOINT_CONFIG.get("target_file"))
+            if error:
+                return {**error, "mode": self.operation_mode}
+            joints = target["joints"]
+            speed = target["speed"] if speed is None else speed
+            blend_radius = target["blend_radius"] if blend_radius is None else blend_radius
+            target_source = "file"
+
         if "robot_arm" in self._device_errors:
             return {
                 "accepted": False,
                 "code": "robot_fault",
                 "mode": self.operation_mode,
                 "message": self._device_errors["robot_arm"],
-            }
-        if self._jog is not None and self._jog.running:
-            return {
-                "accepted": False,
-                "code": "jog_busy",
-                "mode": self.operation_mode,
-                "message": "stop the active jog before sending a target joint command",
             }
 
         command, error = validate_manual_joint_command(
@@ -403,60 +417,110 @@ class HardwareRecognitionRuntime:
                 "message": self._device_errors.get("robot_arm", "failed to connect to RealMan arm"),
             }
 
-        self.system_state = "manual_moving"
-        try:
-            ok = self._robot.movej(
-                command["joints"],
-                v=command["speed_percent"],
-                r=command["blend_radius_percent"],
-                block=1 if block else 0,
-            )
-        except Exception as exc:
-            self.system_state = "idle"
-            return {
-                "accepted": False,
-                "code": "motion_failed",
-                "message": str(exc),
-            }
-        if not ok:
-            self.system_state = "idle"
-            return {
-                "accepted": False,
-                "code": "motion_failed",
-                "message": "RealMan SDK rejected the joint motion",
-            }
+        # 新目标优先：停掉正在运行的点动或上一次绝对运动。
+        self._stop_manual_motion()
 
-        current = self._robot.get_current_joint()
-        if current:
-            self.current_joints = [float(value) for value in current[: len(self.current_joints)]]
-
+        target_deg = list(command["joints"])
+        if command["joint_unit"] == "rad":
+            target_deg = [value * 180.0 / 3.141592653589793 for value in target_deg]
+        pending: Dict[str, Any] = {
+            "target_joints_deg": target_deg,
+            "started_at": time.monotonic(),
+            "done": threading.Event(),
+            "result": None,
+        }
         with self._lock:
-            self.last_manual_motion = {**command, "block": bool(block)}
-            if block:
-                self._pending_manual_motion = None
-                self.system_state = "idle"
-            else:
-                # The SDK has accepted the command but the movement is still
-                # running.  mqtt_service waits for this state to finish and
-                # publishes manual_motion_completed on up/event.
-                target_deg = list(command["joints"])
-                if command["joint_unit"] == "rad":
-                    target_deg = [value * 180.0 / 3.141592653589793 for value in target_deg]
-                self._pending_manual_motion = {
-                    "target_joints_deg": target_deg,
-                    "started_at": time.monotonic(),
-                }
+            self._manual_move = pending
+            self.system_state = "manual_moving"
+            self.last_manual_motion = {**command, "block": True, "target_source": target_source}
+        self._manual_move_thread = threading.Thread(
+            target=self._run_manual_move,
+            args=(pending, command["joints"], command["speed_percent"], command["blend_radius_percent"]),
+            name="manual-movej",
+            daemon=True,
+        )
+        self._manual_move_thread.start()
 
         return {
             "accepted": True,
             "code": "ok",
             "mode": self.operation_mode,
-            "robot_result": "completed" if block else "accepted",
+            "robot_result": "accepted",
+            "target_source": target_source,
             "joints": command["joints"],
             "joint_unit": command["joint_unit"],
             "speed_percent": command["speed_percent"],
             "current_joints": list(self.current_joints),
         }
+
+    def _run_manual_move(self, pending: Dict[str, Any], joints: Any, speed: int, blend: int) -> None:
+        """后台执行阻塞 movej，并在结束时写入完成结果。"""
+        result: Dict[str, Any]
+        try:
+            ok = bool(self._robot.movej(joints, v=speed, r=blend, block=1))
+            if ok:
+                result = {"success": True, "robot_result": "completed"}
+            else:
+                result = {
+                    "success": False,
+                    "robot_result": "failed",
+                    "code": "motion_failed",
+                    "message": "RealMan SDK rejected the joint motion",
+                }
+        except Exception as exc:
+            result = {
+                "success": False,
+                "robot_result": "failed",
+                "code": "motion_failed",
+                "message": str(exc),
+            }
+
+        try:
+            current = self._robot.get_current_joint()
+            if current:
+                self.current_joints = [float(value) for value in current[: len(self.current_joints)]]
+        except Exception:
+            pass
+
+        with self._lock:
+            # 被新指令/点动接管时 _stop_manual_motion 已经写过结果。
+            if not pending["done"].is_set():
+                pending["result"] = {**result, "current_joints": list(self.current_joints)}
+                pending["done"].set()
+            if self._manual_move is pending:
+                self._manual_move = None
+                if self.system_state == "manual_moving":
+                    self.system_state = "idle"
+
+    def _manual_move_active(self) -> bool:
+        pending = self._manual_move
+        return pending is not None and not pending["done"].is_set()
+
+    def _stop_manual_motion(self) -> None:
+        """停止点动与正在执行的绝对运动；绝对运动记为被接管。"""
+        self.stop_manual_jog()
+        with self._lock:
+            pending, self._manual_move = self._manual_move, None
+            thread, self._manual_move_thread = self._manual_move_thread, None
+            if pending is not None and not pending["done"].is_set():
+                pending["result"] = {
+                    "success": False,
+                    "robot_result": "failed",
+                    "code": "motion_preempted",
+                    "message": "manual motion superseded by a newer command",
+                    "current_joints": list(self.current_joints),
+                }
+                pending["done"].set()
+            if self.system_state in ("manual_moving", "manual_jogging"):
+                self.system_state = "idle"
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            if self._robot_connected and self._robot is not None:
+                try:
+                    self._robot.stop_motion()
+                except Exception:
+                    pass
+            thread.join(timeout=1.0)
+
 
     def manual_jog(self, directions: Any, speed: Any = None, timeout_ms: Any = None) -> Dict[str, Any]:
         """Start/update/stop continuous joint jog from lever directions."""
@@ -473,13 +537,9 @@ class HardwareRecognitionRuntime:
         command, error = validate_jog_command(directions, speed, self.mode_config)
         if error:
             return error
-        if self._pending_manual_motion is not None or self.system_state == "manual_moving":
-            return {
-                "accepted": False,
-                "code": "jog_busy",
-                "mode": self.operation_mode,
-                "message": "a target joint motion is still running",
-            }
+        if self._manual_move_active() or self.system_state == "manual_moving":
+            # 点动优先：打断正在执行的绝对关节运动后立即接管。
+            self._stop_manual_motion()
         if not self._ensure_robot():
             return {
                 "accepted": False,
@@ -580,13 +640,8 @@ class HardwareRecognitionRuntime:
                 pass
 
     def wait_manual_motion(self, timeout_s: float = 30.0) -> Dict[str, Any]:
-        """Wait for a non-blocking RealMan movej to reach its target.
-
-        The RealMan SDK's non-blocking call only acknowledges dispatch.  The
-        runtime therefore polls the controller's joint readback and emits the
-        completion event when all joints are within a small tolerance.
-        """
-        pending = self._pending_manual_motion
+        """等待绝对关节运动结束（由后台 movej 线程写入完成结果）。"""
+        pending = self._manual_move
         if pending is None:
             return {
                 "success": True,
@@ -594,37 +649,23 @@ class HardwareRecognitionRuntime:
                 "current_joints": list(self.current_joints),
             }
 
-        deadline = time.monotonic() + max(0.1, float(timeout_s))
-        target = pending["target_joints_deg"]
-        try:
-            while time.monotonic() < deadline:
-                current = self._robot.get_current_joint() if self._robot is not None else None
-                if current:
-                    self.current_joints = [float(value) for value in current[: len(self.current_joints)]]
-                    if len(self.current_joints) == len(target) and max(
-                        abs(a - b) for a, b in zip(self.current_joints, target)
-                    ) <= 0.5:
-                        self._pending_manual_motion = None
-                        self.system_state = "idle"
-                        return {
-                            "success": True,
-                            "robot_result": "completed",
-                            "current_joints": list(self.current_joints),
-                        }
-                time.sleep(0.05)
-        except Exception as exc:
-            self._pending_manual_motion = None
-            self.system_state = "idle"
-            return {"success": False, "robot_result": "failed", "message": str(exc)}
-
-        self._pending_manual_motion = None
-        self.system_state = "idle"
-        return {
+        if not pending["done"].wait(max(0.1, float(timeout_s))):
+            # 超时按安全优先处理：停掉运动并返回失败。
+            self._stop_manual_motion()
+            return {
+                "success": False,
+                "robot_result": "failed",
+                "code": "motion_timeout",
+                "message": "manual motion completion timed out",
+                "current_joints": list(self.current_joints),
+            }
+        return dict(pending.get("result") or {
             "success": False,
             "robot_result": "failed",
-            "message": "manual motion completion timed out",
+            "code": "motion_failed",
+            "message": "manual motion finished without a result",
             "current_joints": list(self.current_joints),
-        }
+        })
 
     # ------------------------------------------------------------------
     # system control
@@ -633,7 +674,7 @@ class HardwareRecognitionRuntime:
         if command == "set_mode":
             return self.set_mode(parameters.get("mode"))
         if command == "initialize":
-            self.stop_manual_jog()
+            self._stop_manual_motion()
             result = self.initialize()
             required_ok = all(
                 result[key] for key in ("robot_ok", "gripper_ok", "camera_ok", "detector_ok")
@@ -658,7 +699,7 @@ class HardwareRecognitionRuntime:
                 "parameters": parameters,
             }
         if command == "emergency_stop":
-            self.stop_manual_jog()
+            self._stop_manual_motion()
             if self._sample_can is not None:
                 self._sample_can.stop()
             self._stop_gripper_motion()
@@ -682,18 +723,18 @@ class HardwareRecognitionRuntime:
                 }
             self.system_state = "running"
         elif command == "stop":
-            self.stop_manual_jog()
+            self._stop_manual_motion()
             self._stop_gripper_motion()
             self.system_state = "idle"
             self.current_task_id = None
         elif command == "pause":
-            self.stop_manual_jog()
+            self._stop_manual_motion()
             self._stop_gripper_motion()
             self.system_state = "paused"
         elif command == "resume":
             self.system_state = "running"
         elif command == "reset":
-            self.stop_manual_jog()
+            self._stop_manual_motion()
             self.system_state = "idle"
             self.current_task_id = None
         else:
@@ -720,7 +761,7 @@ class HardwareRecognitionRuntime:
 
     def shutdown(self) -> None:
         """Release all hardware resources; safe to call more than once."""
-        self.stop_manual_jog()
+        self._stop_manual_motion()
         if self._sample_can is not None:
             try:
                 self._sample_can.stop()

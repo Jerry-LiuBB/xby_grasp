@@ -161,7 +161,9 @@ class TargetRecognitionMqttService:
             )
             self.publish(self.topics.manual_joint_response, response_envelope(request, payload), qos=1)
             self.publish_status(retain=True)
-            if payload.get("accepted") and block is False:
+            if payload.get("accepted"):
+                # 硬件侧在后台线程执行 movej，应答只表示指令已接受；
+                # 实际的完成/失败通过 up/event 的 manual_motion_completed 通知。
                 timeout_ms = request.payload.get("timeout_ms", 30000)
                 threading.Thread(
                     target=self._wait_manual_motion,

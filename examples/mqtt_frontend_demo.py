@@ -36,7 +36,7 @@ def main() -> None:
         ],
         default="recognize",
     )
-    parser.add_argument("--joints", nargs=6, type=float, help="Six joint targets for manual_joint")
+    parser.add_argument("--joints", nargs=6, type=float, help="Six joint targets for manual_joint; omit to use config/manual_joint_targets.json")
     parser.add_argument(
         "--directions",
         nargs=6,
@@ -77,16 +77,16 @@ def main() -> None:
         topic = topics.mode_set_request
         payload = {"mode": "auto" if args.task == "set_auto" else "manual"}
     elif args.task == "manual_joint":
-        if args.joints is None:
-            raise SystemExit("--joints is required for --task manual_joint")
         topic = topics.manual_joint_request
         payload = {
-            "joints": args.joints,
             "joint_unit": "deg",
             "speed_percent": args.speed,
             "blend_radius_percent": 0,
             "block": True,
         }
+        if args.joints is not None:
+            payload["joints"] = args.joints
+        # 不带 joints 时服务端读取 config/manual_joint_targets.json
     elif args.task == "manual_jog":
         topic = topics.manual_jog_request
         payload = {

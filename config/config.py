@@ -148,6 +148,15 @@ MODE_CONFIG = {
     "manual_jog_max_step_deg": 0.60,
 }
 
+# down/manual/joint/request 不带 joints 时读取该文件作为目标角，方便现场直接改
+# 参数而不改代码；每次请求都会重新读文件，运行中修改即时生效。
+# 文件格式（JSON）：
+#   {"target_joints_deg": [0, -20, 90, 0, 50, 0],
+#    "speed_percent": 10, "blend_radius_percent": 0}
+MANUAL_JOINT_CONFIG = {
+    "target_file": os.path.join(PROJECT_ROOT, "config", "manual_joint_targets.json"),
+}
+
 DETECTRON2_CONFIG = {
     "base_model": "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml",
     "confidence_threshold": 0.7,

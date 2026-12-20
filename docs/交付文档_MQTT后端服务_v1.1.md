@@ -1,9 +1,11 @@
 # 目标识别模块 MQTT 后端服务交付文档
 
-版本：V1.0  
-日期：2026-12-18  
+版本：V1.1  
+日期：2026-12-20  
 交付形态：独立后端服务（客户通过 MQTT 接口调用）  
 服务入口：`scripts/run_mqtt_service.py`
+
+> V1.1 更新（2026-12-20）：夹爪与灯光改为手动接口 0x204 CAN 帧；手动关节绝对运动改为异步独立链路，支持从参数文件读取目标角。详见 1.3 与文末变更摘要。
 
 ---
 
@@ -50,6 +52,30 @@
 
 > 结论：客户现场抓取的几何精度与操作员在 `grasp_preview_app.py` 中验证的结果一致。抓取几何和速度常量位于 `scripts/grasp_preview_app.py` 顶部（第 38-70 行附近），修改后需重启服务生效，未经现场验证请勿改动。
 
+### 1.3 V1.1 更新说明（2026-12-20）
+
+#### 1.3.1 夹爪与灯光改用 0x204 手动控制 CAN 帧
+
+按 `docs/机械臂手动接口需求V2.xlsx`「导航控制」页，夹爪与灯光不再使用原速度模式舵机协议和 MQTT→CAN 网关，统一由一帧标准 CAN 报文控制：
+
+| 项目 | 内容 |
+| --- | --- |
+| 控制帧 | `0x204`，标准帧 8 字节，20 ms 周期，500 kbps 仲裁 / 5 Mbps 数据（CAN FD） |
+| Byte0 | 夹爪：`0x0` 无效 / `0x1` 张开 / `0x2` 闭合 / `0x3` 停止 |
+| Byte1 | 灯光：`0x0` 关闭 / `0x1` 打开 |
+| Byte2~7 | 预留，固定 0 |
+| 反馈帧 | `0x3B7`，字节定义同上 |
+| 适配器 | 复用 ZLG USBCANFD-200U（`CONTROL_CAN_CONFIG`，`channel=0`） |
+
+开合行程时间由 `GRIPPER_CONFIG` 的 `open_duration_s` / `close_duration_s` 决定（默认各 1 s），到时自动补发 `0x3` 停止，避免电机堵转；协议本身无位置/限位反馈。灯光与夹爪共用同一设备实例，因此两者状态在同一帧里同时下发。
+
+#### 1.3.2 手动关节绝对运动改为异步独立链路
+
+- `down/manual/joint/request` 在后台线程执行阻塞 `movej`，响应立即返回 `accepted`，完成/失败通过 `up/event` 的 `manual_motion_completed` 通知；
+- 与摇杆点动彻底解耦：下发目标角会先停正在运行的点动；绝对运动执行中收到点动会立即中止该运动并交给拨杆接管；不再返回 `jog_busy`；
+- 请求可省略 `joints`，此时目标角从参数文件 `config/manual_joint_targets.json` 读取，现场改文件即时生效，无需重启；
+- `stop` / `pause` / `emergency_stop` / `reset` 都会中止进行中的绝对运动。
+
 ---
 
 ## 2 交付物清单
@@ -72,11 +98,13 @@
 | `communication/control_can.py` | 0x204 手动控制 CAN（夹爪 Byte0 / 灯光 Byte1 共用一帧，0x3B7 反馈） |
 | `robot/`、`camera/`、`gripper/`、`vision/`、`utils/` | 设备封装、RealSense 相机、夹爪、二维码位姿检测、标定与几何工具 |
 | `config/config.py` | 全部设备与运行配置 |
+| `config/manual_joint_targets.json` | 手动关节绝对运动的目标角参数文件（请求不带 `joints` 时读取，可现场编辑） |
 | `config/qr_grasp.example.json` | 二维码标定配置模板（现场需复制为 `config/qr_grasp.local.json` 并填入实测标定） |
 | `scripts/grasp_preview_app.py` | 操作员验证的识别抓取管线（也是抓取几何常量所在处） |
 | `scripts/auto_grasp.py` | 识别/逆解等基础函数 |
 | `docs/MQTT接口通信协议_V0.3.md` | 模式切换、手动关节、配置、光源等基础协议（完整自包含版本） |
 | `docs/MQTT接口通信协议（20261203新增）.pdf` | 摇杆点动（jog）与采样罐（sample_can）接口协议 |
+| `docs/机械臂手动接口需求V2.xlsx` | 夹爪 / 灯光 0x204 手动控制 CAN 帧需求（V1.1 依据） |
 | `docs/qr_grasp.md` | 二维码打印、手眼标定、抓取示教与验证说明 |
 | `docs/目标识别模块集成开发技术协议V1.0_20261008.docx` | 甲方技术协议 |
 | `requirements-qr.txt` | 二维码运行时最低依赖清单 |
@@ -133,6 +161,7 @@ pip install -r requirements-qr.txt
 3. `CONTROL_CAN_CONFIG`：现场 CAN 适配器通道、位速率等，默认已按 USBCANFD-200U 配置；夹爪与灯光共用该设备，不使用夹爪/灯光时将 `enabled` 设为 `false`。
 4. `SAMPLE_CAN_CONFIG`：采样罐动作电平类型与脉宽，默认 24 V 脉冲、各动作脉宽按 20261203 协议。
 5. `MODE_CONFIG`：手动模式速度上限（默认 30%）、点动周期与角速度系数。
+6. `MANUAL_JOINT_CONFIG` + `config/manual_joint_targets.json`：手动关节绝对运动的目标角（度）、速度与 blend，请求不带 `joints` 时读取；每次请求重新读文件，改完立即生效。
 
 ### 4.3 配置并完成二维码标定（`config/qr_grasp.local.json`）
 
@@ -150,7 +179,7 @@ Copy-Item config/qr_grasp.example.json config/qr_grasp.local.json
 
 ### 4.4 参数配置接口可调项
 
-前端可通过 `down/config/get` / `down/config/set` 调整的键（见 `communication/module_config.py`）：识别置信度、搜索策略、抓取偏移/速度、任务默认超时 `task.default_timeout_ms`、光源最大亮度等。相机/标定/机械臂底层参数不向前端开放。
+前端可通过 `down/config/get` / `down/config/set` 调整的键（见 `communication/module_config.py`）：识别置信度、搜索策略、抓取偏移/速度、任务默认超时 `task.default_timeout_ms`、光源最大亮度等。相机/标定/机械臂底层参数不向前端开放。手动关节目标角不走 MQTT 配置，而是 `config/manual_joint_targets.json`（见 7.5）。
 
 ---
 
@@ -221,7 +250,7 @@ python scripts/mqtt_test_app.py --broker-host 127.0.0.1
 4. 确认模式为 `auto`（默认）。若当前为 `manual`，先发 `down/mode/set` 切回 `auto`。
 5. 下发识别任务验证二维码识别（`task_id` 自定，`target_id` 为码内容 `CAN_A` / `CAN_B`；不传则用配置默认目标）。
 6. 确认现场标定和位姿后下发抓取任务。
-7. 手动/运维接口按需使用：模式切换、手动关节、摇杆点动、采样罐动作、配置查询、光源控制。
+7. 手动/运维接口按需使用：模式切换、手动关节（默认读取 `config/manual_joint_targets.json`，也可在请求里带 `joints`）、摇杆点动、采样罐动作、配置查询、光源控制。手动关节的应答只表示已接受，完成结果看 `up/event` 的 `manual_motion_completed`。
 
 自检示例命令（使用仓库自带模拟前端）：
 
@@ -250,8 +279,8 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | 模块→前端 | `up/control/response` | 控制响应 |
 | 前端→模块 | `down/mode/set` | 自动/手动模式切换 |
 | 模块→前端 | `up/mode/response` | 模式切换响应 |
-| 前端→模块 | `down/manual/joint/request` | 手动关节目标角度运动（movej） |
-| 模块→前端 | `up/manual/joint/response` | 手动关节运动响应 |
+| 前端→模块 | `down/manual/joint/request` | 手动关节绝对目标运动（可省略 `joints`，读取参数文件；异步执行） |
+| 模块→前端 | `up/manual/joint/response` | 手动关节运动响应（`robot_result=accepted`，完成结果走 `up/event`） |
 | 前端→模块 | `down/manual/joint/jog/request` | 摇杆拨杆连续点动（20261203） |
 | 模块→前端 | `up/manual/joint/jog/response` | 点动响应（20261203） |
 | 前端→模块 | `down/sample_can/request` | 采样罐动作（20261203） |
@@ -269,7 +298,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | 前端→模块 | `down/light/control` | 光源控制 |
 | 模块→前端 | `up/alarm` | 故障与报警 |
 | 模块→前端 | `up/heartbeat` | 心跳（含遗嘱消息） |
-| 模块→前端 | `up/event` | 普通事件（如异步手动运动完成） |
+| 模块→前端 | `up/event` | 普通事件（含 `manual_motion_completed` 手动关节运动完成/失败通知） |
 
 字段级定义、错误码、示例报文见：
 
@@ -333,6 +362,85 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 - `down/task/recognize/request` 且 `task_type` 为 `recognize`（或省略）：只识别，不运动；
 - `down/task/grasp/request` 且 `task_type` 不为 `recognize`：识别 + 抓取运动；若请求显式带 `task_type: "recognize"`，仍按仅识别处理。
 
+### 7.5 手动关节绝对运动与摇杆点动（V1.1）
+
+两条链路相互独立，可同时挂在同一客户端。
+
+#### 7.5.1 绝对关节运动 `down/manual/joint/request`
+
+请求（省略 `joints` 时读取 `config/manual_joint_targets.json`）：
+
+```json
+{
+  "joint_unit": "deg",
+  "speed_percent": 10,
+  "blend_radius_percent": 0,
+  "timeout_ms": 30000
+}
+```
+
+也可显式指定目标（优先于参数文件）：
+
+```json
+{"joints": [0, -20, 90, 0, 50, 0], "speed_percent": 10}
+```
+
+响应立即返回（不等运动结束）：
+
+```json
+{
+  "accepted": true,
+  "code": "ok",
+  "robot_result": "accepted",
+  "target_source": "file",
+  "joints": [0, -20, 90, 0, 50, 0],
+  "current_joints": [0, -20, 90, 0, 50, 0]
+}
+```
+
+运动结束后在 `up/event` 发布完成通知：
+
+```json
+{
+  "event": "manual_motion_completed",
+  "status": "completed",
+  "success": true,
+  "robot_result": "completed",
+  "current_joints": [...]
+}
+```
+
+失败时 `status=failed`，`code` 为 `motion_failed`、`motion_preempted`（被新指令或点动接管）或 `motion_timeout`（`timeout_ms` 默认 30 s，超时会主动停机）。
+
+参数文件格式（每次请求重新读取，改完即时生效）：
+
+```json
+{
+  "target_joints_deg": [0, -20, 90, 0, 50, 0],
+  "speed_percent": 10,
+  "blend_radius_percent": 0
+}
+```
+
+文件缺失或格式错误返回 `target_file_missing` / `target_file_invalid` / `target_file_error`，不会触发运动。
+
+校验与边界：6 个关节、`speed_percent` 1~30、`joint_unit` 仅 `deg/rad`、`blend_radius_percent` 0~100；与 V1.0 相同，该接口不做关节限位与自碰撞规划。
+
+#### 7.5.2 两条链路的关系
+
+| 场景 | 行为 |
+| --- | --- |
+| 点动运行中收到绝对关节指令 | 先停点动，再执行目标角运动 |
+| 绝对运动执行中收到点动 | 立即中止绝对运动（`rm_set_arm_stop`）并交给拨杆接管 |
+| 绝对运动执行中再次收到绝对指令 | 最后一条优先，旧运动记为 `motion_preempted` |
+| `stop` / `pause` / `emergency_stop` / `reset` | 中止绝对运动与点动 |
+
+> 兼容性提示：`block` 字段仍可传但不再改变时序，完成判断请使用 `up/event` 的 `manual_motion_completed`。
+
+#### 7.5.3 摇杆点动 `down/manual/joint/jog/request`
+
+`directions` 固定 6 个，取值 `increase/hold/decrease`（对应 J1~J6）；收到非 `hold` 后服务端以 20 Hz 流式下发，全部 `hold` 即停止。speed=10 时约 2°/s、speed=30 时约 6°/s。响应发布到 `up/manual/joint/jog/response`。
+
 ---
 
 ## 8 状态、报警与安全机制
@@ -352,8 +460,8 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 ### 8.2 安全约束
 
 1. 模式约束：识别/抓取任务仅 `auto` 模式接受；手动关节/点动仅 `manual` 模式接受。
-2. 急停：`control/request` 的 `emergency_stop` 在任意模式立即生效，停止点动、采样罐、夹爪、机械臂运动。急停后手动运动一律拒绝，需先 `reset`。
-3. 手动模式速度上限默认 30%；手动目标关节数必须为 6；点动方向必须为 `increase/hold/decrease`，全 `hold` 立即停止。
+2. 急停：`control/request` 的 `emergency_stop` 在任意模式立即生效，停止点动、绝对关节运动、采样罐、夹爪、机械臂运动。急停后手动运动一律拒绝，需先 `reset`。
+3. 手动模式速度上限默认 30%；手动目标关节数必须为 6；点动方向必须为 `increase/hold/decrease`，全 `hold` 立即停止。绝对关节运动与点动互相接管（见 7.5.2），任一时刻只有一种手动运动在执行。
 4. 抓取管线的硬限位：J2 预检 ≥99.5° 拒绝、执行中 J2 >100° 停止；入口直线每步 10 mm、位置误差 >6 mm 或 J2 超限即停止。
 5. 抓取失败或取消时服务会调用机械臂停止运动（`stop_motion`）；若停止失败进入 `fault`，需检查设备后重新 `initialize`。
 6. 任务被 `stop` / `cancel` / 急停中止后，不续接旧轨迹；后续需 `reset` 再提交新的唯一 `task_id` 任务。
@@ -370,6 +478,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 5. **重复消息**：服务对重复 `task_id` 的 QoS1 重发做幂等保护；前端重试请使用新的 `task_id`，或先查询任务状态/结果。
 6. **断线**：MQTT 断开会触发运行中异步任务停止（`stop`）。重连后前端应主动发 `down/status/get` 刷新状态。
 7. **重启**：重启会清除内存中的任务结果缓存，需重新 `initialize`。
+8. **手动目标角**：直接编辑 `config/manual_joint_targets.json` 即可，下一次 `down/manual/joint/request` 立即生效，无需重启服务（每次请求都会重新读文件）。
 
 ---
 
@@ -386,7 +495,9 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | 任务返回 `system_not_ready` / `reset_required` | 发生过停止、取消、急停或故障 | 发 `control/request` 的 `reset`（故障态需重新 `initialize`） |
 | 抓取成功但 `gripper_result=not_closed` | CAN 夹爪未连接或适配器异常 | 检查 `CONTROL_CAN_CONFIG.enabled`、USBCANFD-200U 连接和 zlgcan 驱动、CAN 总线供电 |
 | `sample_can` 返回 `device_not_connected` | 采样罐执行机构未就绪（依赖机械臂工具端供电） | 确认机械臂连接；核对 `SAMPLE_CAN_CONFIG` |
-| 手动运动/点动被拒绝 | 非手动模式、急停/故障、速度超限、关节数不对、`jog_busy` | 按错误码提示处理；`hold` 全部回中停止点动 |
+| 手动运动/点动被拒绝 | 非手动模式、急停/故障、速度超限、关节数不对、`reset_required` | 按错误码提示处理；`hold` 全部回中停止点动；故障态需重新 `initialize` |
+| 手动关节返回 `target_file_missing` / `target_file_invalid` | 参数文件不存在、JSON 语法错误或 `target_joints_deg` 不是 6 元数组 | 检查 `config/manual_joint_targets.json`，或请求里显式带 `joints` |
+| 手动关节返回 `motion_preempted` / `motion_timeout` | 运动被新指令或点动接管，或 `timeout_ms` 内未到位后被停机 | 抢占属正常行为；超时需检查目标角是否超出关节限位、机械臂是否被遮挡、`speed_percent` 是否过低 |
 | 提示 `unknown_target_id` | `target_id` 不在 `qr_grasp.local.json` 的 `cans` 中 | 使用 `CAN_A` / `CAN_B` 等已配置码内容 |
 
 ---
@@ -413,11 +524,13 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 1. 二维码抓取管线（`grasp_preview_app.py`）使用操作员验证的固定几何与速度常量；`grasp` 请求中的几何/速度字段不覆盖这些常量。如需可配置化，需要重新验证后再评估改动。
 2. 二维码管线的抓取任务整体执行时间未额外套用 MQTT 请求 `timeout_ms` 的总超时定时器；内部单帧识别使用 `auto_grasp.RECOGNIZE_TIMEOUT_MS`（配置调优值，且不小于 30 秒）。内部流程层有 J2 限位、误差校验和停止响应。
 3. `recognize`/`grasp` 返回的 `location_result` 结构在二维码预览管线下与旧模型管线不同；前端请以 `success`、`status`、`failure_reason`、`grasp_result.gripper_result` 为主要判断依据。
-4. 夹爪为 CAN 速度模式开环定时控制，无位置/夹持反馈，`grasp_verified` 无法给出；夹牢与否需现场通过后续检测/人工确认。
+4. 夹爪为 0x204 开合指令的定时开环控制，无位置/夹持反馈（`0x3B7` 仅回显指令状态），`grasp_verified` 无法给出；夹牢与否需现场通过后续检测/人工确认。
 5. 采样罐动作当前通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`），非独立 CAN 帧；如现场机构要求 CAN 帧，需按供应商协议扩展 `SAMPLE_CAN_CONFIG`。
 6. 二维码管线不使用全局感知相机和多源融合（`fusion.state=not_used`），`config.py` 中的 `CAMERA_CONFIG` 仅用于 `--vision model` 模型路径。
 7. `--vision model` 模型路径需要 Detectron2、权重文件等 `requirements.txt` 依赖，非本次二维码交付主路径。
 8. `docs/qr_grasp.md` 第 6 节中关于 `plan_grasp` 的旧描述对应旧管线；以本交付文档和 `QRPreviewRuntime` 代码为准。
+9. 手动关节绝对运动只做参数校验（关节数、速度、单位、blend），不做关节限位与自碰撞规划；`block` 字段不再改变响应时序，完成/失败一律以 `up/event` 的 `manual_motion_completed` 为准。
+10. `config/manual_joint_targets.json` 当前只保存一套目标姿态；如需多套命名姿态，需要再扩展（现有协议未定义 `pose_name`）。
 
 ---
 
@@ -425,6 +538,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 
 - `docs/MQTT接口通信协议_V0.3.md`
 - `docs/MQTT接口通信协议（20261203新增）.pdf`
+- `docs/机械臂手动接口需求V2.xlsx`（0x204 夹爪/灯光控制帧）
 - `docs/qr_grasp.md`
 - `docs/目标识别模块集成开发技术协议V1.0_20261008.docx`
 - `docs/目标识别与机械臂抓取项目计划_截至20261220.md`
@@ -438,3 +552,39 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | `communication/qr_runtime.py` | 新增 `_PreviewObserver`、`QRPreviewRuntime`；MQTT 二维码任务的 `recognize`/`grasp` 改为 `grasp_preview_app.run_once`；补充分辨率/标定加载 `gp.load_calibration`、`target_id` 校验与默认目标覆盖、夹爪闭爪逻辑 |
 | `scripts/run_mqtt_service.py` | `--vision qr` 由 `QRRecognitionRuntime` 切换为 `QRPreviewRuntime` |
 | `scripts/mqtt_test_app.py` | 删除 `ScriptQrRuntime` 及 lambda 递归覆盖，统一使用 `QRPreviewRuntime` |
+
+---
+
+## 附：V1.1 代码变更摘要（2026-12-20）
+
+| 文件 | 变更 |
+| --- | --- |
+| `communication/control_can.py` | 新增：0x204 控制帧 20 ms 周期发送、0x3B7 反馈解析，夹爪与灯光共用同一设备 |
+| `gripper/gripper.py` | 张开/闭合改发 `0x1`/`0x2`，按 `GRIPPER_CONFIG` 时长后补发 `0x3`；删除速度模式与 RPM 配置 |
+| `communication/hardware_runtime.py` | 夹爪与灯光共用 `CONTROL_CAN_CONFIG` 设备；手动关节运动改为后台异步执行并与点动互相接管；支持从参数文件读取目标角；`stop/pause/急停/reset` 中止绝对运动 |
+| `communication/manual_motion.py` | 新增 `load_joint_target()`，读取并校验目标角参数文件 |
+| `communication/mqtt_service.py` | `manual/joint/request` 不再依赖 `block`，完成/失败统一走 `up/event` |
+| `communication/mock_runtime.py` | 同步支持目标文件与 `target_source`，响应时序与硬件运行时一致 |
+| `communication/qr_runtime.py` | 初始化时一并连接灯光 CAN；手动关节门禁放行 `manual_moving`（支持新目标抢占） |
+| `config/config.py` | 新增 `CONTROL_CAN_CONFIG`、`MANUAL_JOINT_CONFIG`；删除 `GRIPPER_CAN_CONFIG`、`CAN_GATEWAY_CONFIG` |
+| `config/manual_joint_targets.json` | 新增：手动关节目标角参数文件（现场可编辑） |
+| `communication/gripper_can.py`、`communication/can_gateway.py` | 删除（旧速度模式舵机协议、MQTT→CAN 灯光网关） |
+| `scripts/_test_control_can.py` | 新增：0x204 夹爪/灯光现场自检（替代原 `_test_gripper_can.py`） |
+| `tests/test_can_gripper.py`、`tests/test_hardware_jog.py` | 新增/重写 CAN 帧、夹爪指令、异步绝对运动、链路接管与目标文件用例（全套 40 项通过） |
+| `README.md`、`docs/qr_grasp.md` | 同步 0x204 协议、目标参数文件与手动关节异步语义 |
+
+### V1.1 现场自检命令
+
+```powershell
+# 夹爪/灯光 0x204 自检（张开 → 停止 → 闭合 → 停止 → 灯光开/关，并打印 0x3B7 反馈）
+python scripts/_test_control_can.py
+# 只连总线并打印反馈
+python scripts/_test_control_can.py --connect
+
+# 手动关节：使用参数文件 target_joints_deg
+python examples/mqtt_frontend_demo.py --task set_manual
+python examples/mqtt_frontend_demo.py --task manual_joint
+
+# 手动关节：临时指定目标
+python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
+```

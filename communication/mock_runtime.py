@@ -3,6 +3,7 @@ import time
 from typing import Any, Dict, Optional
 
 from .manual_motion import (
+    load_joint_target,
     merge_mode_config,
     validate_jog_command,
     validate_manual_joint_command,
@@ -14,9 +15,10 @@ from .module_config import ModuleConfig
 from .module_config import validate_light_command
 
 try:
-    from config.config import CAMERA_CONFIG
+    from config.config import CAMERA_CONFIG, MANUAL_JOINT_CONFIG
 except ImportError:  # pragma: no cover - direct module execution fallback
     CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
+    MANUAL_JOINT_CONFIG = {"target_file": ""}
 
 
 class MockRecognitionRuntime:
@@ -82,6 +84,16 @@ class MockRecognitionRuntime:
         if error:
             return error
 
+        target_source = "request"
+        if joints is None:
+            target, error = load_joint_target(MANUAL_JOINT_CONFIG.get("target_file"))
+            if error:
+                return {**error, "mode": self.operation_mode}
+            joints = target["joints"]
+            speed = target["speed"] if speed is None else speed
+            blend_radius = target["blend_radius"] if blend_radius is None else blend_radius
+            target_source = "file"
+
         command, error = validate_manual_joint_command(
             joints, speed, joint_unit, blend_radius, self.mode_config
         )
@@ -89,16 +101,16 @@ class MockRecognitionRuntime:
             return error
 
         with self._lock:
-            self.system_state = "manual_moving"
             self.current_joints = command["joints"]
-            self.last_manual_motion = {**command, "block": bool(block)}
+            self.last_manual_motion = {**command, "block": True, "target_source": target_source}
             self.system_state = "idle"
 
         return {
             "accepted": True,
             "code": "ok",
             "mode": self.operation_mode,
-            "robot_result": "completed" if block else "accepted",
+            "robot_result": "accepted",
+            "target_source": target_source,
             "joints": command["joints"],
             "joint_unit": command["joint_unit"],
             "speed_percent": command["speed_percent"],

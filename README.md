@@ -2,7 +2,7 @@
 
 使用 RealSense D435、RealMan 机械臂和夹爪的视觉抓取工程。当前默认提供二维码定位方案：A、B 两种罐子分别贴 `CAN_A`、`CAN_B`，二维码贴在罐体右侧支架外平面；相机安装在机械臂末端，使用手眼标定和实时机器人位姿转换坐标。
 
-MQTT 后端服务交付以 [交付文档_MQTT后端服务_v1.0.md](docs/交付文档_MQTT后端服务_v1.0.md) 为准，本文档与其冲突之处以交付文档为准。
+MQTT 后端服务交付以 [交付文档_MQTT后端服务_v1.1.md](docs/交付文档_MQTT后端服务_v1.1.md) 为准，本文档与其冲突之处以交付文档为准。
 
 二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。仓库中的 `config/qr_grasp.example.json` 是没有实测标定的模板，现场必须先生成 `config/qr_grasp.local.json` 并完成手眼标定后，才能正常识别和抓取。
 
@@ -342,6 +342,10 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 # 切换到手动模式，然后低速逐关节运动（速度百分比可用 --speed 调整）
 python examples/mqtt_frontend_demo.py --task set_manual
 python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50 0 --speed 10
+# 省略 --joints 时读取参数文件 config/manual_joint_targets.json（改文件即时生效，无需重启）
+python examples/mqtt_frontend_demo.py --task manual_joint
+# 绝对关节指令是独立链路：应答只表示已接受，完成/失败由 up/event 的 manual_motion_completed 通知；
+# 下发新目标会自动停掉正在运行的点动，运动中途收到点动会中断绝对运动并交给拨杆接管
 
 # 20261203 新增：六关节连续点动，全 hold 即停止
 # directions 依次对应关节 1~6：increase=拨杆朝上（角度增大），decrease=朝下，hold=居中
@@ -372,7 +376,7 @@ python scripts/run_grasp_once_camera.py --qr-config config\qr_grasp.local.json -
 
 接口与交付细节见：
 
-- [交付文档_MQTT后端服务_v1.0.md](docs/交付文档_MQTT后端服务_v1.0.md)
+- [交付文档_MQTT后端服务_v1.1.md](docs/交付文档_MQTT后端服务_v1.1.md)
 - [MQTT接口通信协议_V0.3.md](../docs/MQTT接口通信协议_V0.3.md)
 - [MQTT接口通信协议（20261203新增）.pdf](docs/MQTT接口通信协议（20261203新增）.pdf)
 
@@ -618,7 +622,7 @@ lora_grasp/
 ├── tools/
 │   └── label_tool.py          # 数据标注工具
 ├── docs/
-│   ├── 交付文档_MQTT后端服务_v1.0.md
+│   ├── 交付文档_MQTT后端服务_v1.1.md
 │   ├── qr_grasp.md
 │   ├── MQTT接口通信协议_V0.3.md
 │   └── MQTT接口通信协议（20261203新增）.pdf
@@ -776,7 +780,7 @@ gripper.stop()       # 立即发 0x3
 
 ## 故障排除
 
-MQTT/二维码服务的完整故障排查（Broker 连接、`initialize` 失败、`mode_mismatch`、`gripper_result=not_closed` 等）见 [交付文档_MQTT后端服务_v1.0.md](docs/交付文档_MQTT后端服务_v1.0.md) 第 10 节。
+MQTT/二维码服务的完整故障排查（Broker 连接、`initialize` 失败、`mode_mismatch`、`gripper_result=not_closed` 等）见 [交付文档_MQTT后端服务_v1.1.md](docs/交付文档_MQTT后端服务_v1.1.md) 第 10 节。
 
 
 ### 相机连接问题

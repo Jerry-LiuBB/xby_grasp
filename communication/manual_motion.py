@@ -5,6 +5,7 @@ use these helpers so that MQTT callers get identical error codes regardless
 of which runtime the service is running.
 """
 
+import json
 import math
 
 
@@ -96,6 +97,50 @@ def validate_manual_motion_allowed(operation_mode, system_state):
             "message": "reset the system before manual motion",
         }
     return None
+
+
+def load_joint_target(path):
+    """Read the manual joint target file.
+
+    Returns (target, error_payload) where target is
+    {"joints": [...], "speed": int|None, "blend_radius": int|None}.  The file
+    is re-read on every request so it can be edited while the service runs.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None, {
+            "accepted": False,
+            "code": "target_file_missing",
+            "message": f"joint target file not found: {path}",
+        }
+    except (OSError, ValueError) as exc:
+        return None, {
+            "accepted": False,
+            "code": "target_file_error",
+            "message": f"failed to read {path}: {exc}",
+        }
+
+    if not isinstance(data, dict):
+        return None, {
+            "accepted": False,
+            "code": "target_file_invalid",
+            "message": "joint target file must contain a JSON object",
+        }
+    joints = data.get("target_joints_deg", data.get("joints"))
+    if not isinstance(joints, (list, tuple)) or not joints:
+        return None, {
+            "accepted": False,
+            "code": "target_file_invalid",
+            "message": "target_joints_deg must be a non-empty list",
+        }
+    target = {"joints": list(joints)}
+    speed = data.get("speed_percent")
+    blend = data.get("blend_radius_percent")
+    target["speed"] = speed if isinstance(speed, (int, float)) else None
+    target["blend_radius"] = blend if isinstance(blend, (int, float)) else None
+    return target, None
 
 
 def validate_manual_joint_command(joints, speed, joint_unit, blend_radius, mode_config):

@@ -166,7 +166,9 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
     def manual_joint_move(self, *args, **kwargs):
         if self.current_task_id:
             return {"accepted": False, "code": "task_busy"}
-        if self._cancel.is_set() or self.system_state not in ("idle", "running", "manual_jogging"):
+        if self._cancel.is_set() or self.system_state not in (
+            "idle", "running", "manual_jogging", "manual_moving"
+        ):
             return {"accepted": False, "code": "initialize_required" if self.system_state == "fault" else "reset_required"}
         return super().manual_joint_move(*args, **kwargs)
 

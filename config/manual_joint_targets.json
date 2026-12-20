@@ -1,0 +1,5 @@
+{
+  "target_joints_deg": [0, -20, 90, 0, 50, 0],
+  "speed_percent": 10,
+  "blend_radius_percent": 0
+}
