@@ -627,6 +627,15 @@ table.kv td{padding:1px 6px}
 <script>
 const $=id=>document.getElementById(id);
 let state='idle', mode='auto', joints=[0,0,0,0,0,0], msgTotal=0;
+// crypto.randomUUID 只在安全上下文（https / localhost）可用；用局域网 IP 打开
+// 时必须回退到 getRandomValues，否则按钮生成 message_id 时抛错、请求发不出去。
+function newId(){
+  if(window.crypto&&typeof crypto.randomUUID==='function')return crypto.randomUUID();
+  const b=new Uint8Array(16);
+  if(window.crypto&&crypto.getRandomValues)crypto.getRandomValues(b);
+  else for(let i=0;i<16;i++)b[i]=Math.floor(Math.random()*256);
+  return Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+}
 const DIRECTIONS=['increase','hold','decrease'];
 
 function setConn(ok){ $('conn').textContent=ok?'SSE 已连接':'离线';
@@ -693,7 +702,7 @@ function showResponse(ok, text, ts){
 }
 async function publish(topic,payload,btn){
   let messageId=null;
-  if(btn){messageId=crypto.randomUUID();track(btn,messageId);}
+  if(btn){messageId=newId();track(btn,messageId);}
   const body={topic:topic,payload:payload};
   if(messageId)body.message_id=messageId;
   return api('/api/publish',body);
@@ -767,11 +776,11 @@ $('btn-auto').onclick=e=>publish(topics.mode_set_request,{mode:'auto'},e.current
 $('btn-manual').onclick=e=>publish(topics.mode_set_request,{mode:'manual'},e.currentTarget);
 
 /* ---------- automatic tasks ---------- */
-$('task-id').value='task-'+crypto.randomUUID().slice(0,8);
+$('task-id').value='task-'+newId().slice(0,8);
 document.querySelectorAll('button[data-task]').forEach(b=>{
   b.onclick=e=>{
     const task=b.dataset.task;
-    const taskId='task-'+crypto.randomUUID().slice(0,8);
+    const taskId='task-'+newId().slice(0,8);
     $('task-id').value=taskId;
     const payload={task_id:taskId,task_type:task,target_id:null,target_types:['sample_can'],
       timeout_ms:parseInt($('task-timeout').value)||60000};
@@ -792,7 +801,7 @@ for(let i=0;i<6;i++){
 }
 let jogTimer=null;
 function sendJog(directions){
-  const payload={command_id:'cmd-jog-'+crypto.randomUUID().slice(0,8),
+  const payload={command_id:'cmd-jog-'+newId().slice(0,8),
     directions:directions,speed_percent:parseInt($('speed').value),timeout_ms:15000};
   publish(topics.manual_jog_request,payload);
 }
@@ -831,7 +840,7 @@ function renderJointTargets(){
 renderJointTargets();
 $('btn-movej').onclick=e=>{
   const js=Array.from({length:6},(_,i)=>parseFloat($('jt'+i).value)||0);
-  publish(topics.manual_joint_request,{command_id:'cmd-joint-'+crypto.randomUUID().slice(0,8),
+  publish(topics.manual_joint_request,{command_id:'cmd-joint-'+newId().slice(0,8),
     joints:js,joint_unit:'deg',speed_percent:parseInt($('speed').value),
     blend_radius_percent:0,block:$('movej-block').checked,timeout_ms:30000},e.currentTarget);
 };
@@ -841,7 +850,7 @@ const ACTIONS=[['motor1_extend','电机1伸出 1s'],['motor2_extend','电机2伸
   ['motor1_retract','电机1缩回 2.5s'],['motor2_retract','电机2缩回 3s']];
 const boxA=$('sample-actions');
 ACTIONS.forEach(([a,label])=>{const b=document.createElement('button');b.textContent=label;
-  b.onclick=ev=>publish(topics.sample_can_request,{command_id:'cmd-sample-'+crypto.randomUUID().slice(0,8),
+  b.onclick=ev=>publish(topics.sample_can_request,{command_id:'cmd-sample-'+newId().slice(0,8),
     action:a,timeout_ms:15000},ev.currentTarget);
   boxA.appendChild(b);});
 
@@ -964,6 +973,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            # 避免浏览器缓存旧页面导致按钮行为与后端不一致
+            self.send_header("Cache-Control", "no-store, must-revalidate")
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/initial_pose":
