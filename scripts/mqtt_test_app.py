@@ -403,7 +403,9 @@ class MqttTestHarness:
                     except Exception as exc:
                         self._preview_camera_failed = True
                         return self._placeholder_jpeg(f"camera init failed: {exc}")
-                color, depth, _ = camera.get_frames()
+                # Preview does not display the colorized depth image. Avoid
+                # the extra full-frame colorizer pass on every HTTP request.
+                color, depth, _ = camera.get_frames(include_colorized_depth=False)
             if color is None:
                 return self._placeholder_jpeg("camera returned no frames")
 
@@ -436,6 +438,13 @@ class MqttTestHarness:
 
         if frame is None:
             return self._placeholder_jpeg(info or "preview unavailable")
+        # Detection stays at the camera resolution. Send a smaller preview
+        # image so the browser and HTTP connection do not become the frame
+        # rate bottleneck.
+        max_preview_width = 960
+        if frame.shape[1] > max_preview_width:
+            preview_height = round(frame.shape[0] * max_preview_width / frame.shape[1])
+            frame = cv2.resize(frame, (max_preview_width, preview_height), interpolation=cv2.INTER_AREA)
         try:
             ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         except Exception:
@@ -908,7 +917,7 @@ $('btn-pose-move').onclick=async e=>{
 loadInitialPose();
 
 /* ---------- preview ---------- */
-let previewTimer=null, previewRunning=false, previewURL=null;
+let previewTimer=null, previewRunning=false, previewURL=null, previewRequestActive=false;
 $('btn-preview-toggle').onclick=()=>{
   if(previewTimer){clearInterval(previewTimer);previewTimer=null;
     $('preview').style.display='none';$('preview-info').textContent='QR 识别画面（含检测框）';
@@ -918,8 +927,13 @@ $('btn-preview-toggle').onclick=()=>{
   $('preview').style.display='block';$('btn-preview-toggle').textContent='关闭预览';
   $('btn-preview-toggle').classList.add('active');
   const tick=()=>{
+    // Do not start another camera request while the previous one is still
+    // being encoded or transferred. Overlapping requests make the browser
+    // show stale frames and cause the ThreadingHTTPServer queue to grow.
+    if(previewRequestActive)return;
     if(state==='running'){$('preview-info').textContent='任务执行中，预览暂停…结束后自动恢复';return;}
     if(state==='fault'){$('preview-info').textContent='系统 fault，预览暂停';return;}
+    previewRequestActive=true;
     // fetch→blob：部分浏览器内核拦截 img.src 直连加载，blob 方式全兼容
     fetch('/api/preview?t='+Date.now())
       .then(r=>{if(!r.ok)throw new Error('http '+r.status);return r.blob();})
@@ -928,7 +942,8 @@ $('btn-preview-toggle').onclick=()=>{
         previewURL=URL.createObjectURL(b);
         $('preview').src=previewURL;
       })
-      .catch(()=>{$('preview-info').textContent='预览不可用（client-only 模式或相机未连接）';});
+      .catch(()=>{$('preview-info').textContent='预览不可用（client-only 模式或相机未连接）';})
+      .finally(()=>{previewRequestActive=false;});
   };
   tick();
   const start=()=>{if(previewTimer)clearInterval(previewTimer);

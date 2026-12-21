@@ -135,7 +135,7 @@ class RealSenseCamera:
         if CAMERA_CONFIG.get("enable_hole_filling", False):
             self.hole_filling_filter = rs.hole_filling_filter()
 
-    def get_frames(self):
+    def get_frames(self, include_colorized_depth=True):
         if not self._initialized:
             raise RuntimeError("Camera not initialized")
 
@@ -157,7 +157,9 @@ class RealSenseCamera:
 
         depth_image = np.asanyarray(depth_frame.get_data())
         color_image = np.asanyarray(color_frame.get_data())
-        colorized_depth = np.asanyarray(self.colorizer.colorize(depth_frame).get_data())
+        colorized_depth = None
+        if include_colorized_depth:
+            colorized_depth = np.asanyarray(self.colorizer.colorize(depth_frame).get_data())
 
         return color_image, depth_image, colorized_depth
 
