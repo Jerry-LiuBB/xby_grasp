@@ -18,7 +18,7 @@ from .sample_can import SampleCanBusyError, SampleCanDeviceError
 try:
     from config.config import (
         CAMERA_CONFIG,
-        CONTROL_CAN_CONFIG,
+        CONTROL_UDP_CONFIG,
         GRASP_CONFIG,
         HEALTH_CONFIG,
         MANUAL_JOINT_CONFIG,
@@ -27,7 +27,7 @@ try:
         SAMPLE_CAN_CONFIG,
     )
 except ImportError:  # pragma: no cover - keep module importable outside project scripts
-    CONTROL_CAN_CONFIG = {"enabled": False}
+    CONTROL_UDP_CONFIG = {"enabled": False}
     HEALTH_CONFIG = {"required_devices": ["robot_arm", "camera"]}
     MANUAL_JOINT_CONFIG = {"target_file": "", "section": None}
     CAMERA_CONFIG = {"width": 848, "height": 480, "fps": 90}
@@ -46,10 +46,11 @@ class HardwareRecognitionRuntime:
     Robotic_Arm SDK) are imported lazily so this module can be imported safely
     on any machine.
 
-    The gripper and the light share one manual-control CAN device: the 0x204
-    frame carries the gripper command in Byte0 and the light state in Byte1
-    (机械臂手动接口需求V2).  The global camera and the sample-can actuator stay
-    optional injectables, and the actuator still uses the arm's tool voltage.
+    The gripper and the light share one UDP channel: the 0x2A4 frame (gripper
+    in DATA[0], light in DATA[1]) is wrapped in the 13-byte UDP2CAN format and
+    sent to the customer gateway (机械臂手动接口需求V2 + UDP2CAN协议).  The
+    global camera and the sample-can actuator stay optional injectables, and
+    the actuator still uses the arm's tool voltage.
     """
 
     def __init__(
@@ -61,7 +62,7 @@ class HardwareRecognitionRuntime:
         detector: Optional[Any] = None,
         transform: Optional[Any] = None,
         global_camera: Optional[Any] = None,
-        control_can: Optional[Any] = None,
+        control_udp: Optional[Any] = None,
     ) -> None:
         self.mode_config = merge_mode_config(mode_config or MODE_CONFIG)
         self.module_config = ModuleConfig()
@@ -89,8 +90,8 @@ class HardwareRecognitionRuntime:
         self._device_errors: Dict[str, str] = {}
         self._robot_connected = False
         self._gripper_connected = False
-        self._control_can = control_can
-        self._control_can_connected = False
+        self._control_udp = control_udp
+        self._control_udp_connected = False
         self._manual_move: Optional[Dict[str, Any]] = None
         self._manual_move_thread: Optional[threading.Thread] = None
         self._jog: Optional[Any] = None
@@ -118,49 +119,50 @@ class HardwareRecognitionRuntime:
         self._device_errors.pop("robot_arm", None)
         return True
 
-    def _ensure_control_can(self) -> bool:
-        """Connect the shared 0x204 manual-control CAN device (gripper + light)."""
-        if self._control_can_connected:
+    def _ensure_control_udp(self) -> bool:
+        """连接夹爪/灯光共用的 UDP 上报通道。"""
+        if self._control_udp_connected:
             return True
-        if self._control_can is None:
-            if not CONTROL_CAN_CONFIG.get("enabled"):
-                self._device_errors["control_can"] = (
-                    "manual control CAN is disabled; set CONTROL_CAN_CONFIG['enabled']=true "
-                    "and configure interface/channel for the CAN adapter"
+        if self._control_udp is None:
+            if not CONTROL_UDP_CONFIG.get("enabled"):
+                self._device_errors["control_udp"] = (
+                    "manual control UDP is disabled; set control_udp.enabled=true "
+                    "and configure host/port"
                 )
                 return False
             try:
-                from communication.control_can import ControlCanDevice
+                from communication.control_udp import ControlUdpDevice
+
+                self._control_udp = ControlUdpDevice(CONTROL_UDP_CONFIG)
             except Exception as exc:  # pragma: no cover - hardware boundary
-                self._device_errors["control_can"] = str(exc)
+                self._device_errors["control_udp"] = str(exc)
                 return False
-            self._control_can = ControlCanDevice(CONTROL_CAN_CONFIG)
         try:
-            connected = bool(self._control_can.connect())
+            connected = bool(self._control_udp.connect())
         except Exception as exc:  # pragma: no cover - hardware boundary
-            self._control_can_connected = False
-            self._device_errors["control_can"] = str(exc)
+            self._control_udp_connected = False
+            self._device_errors["control_udp"] = str(exc)
             return False
         if not connected:
-            self._control_can_connected = False
-            self._device_errors["control_can"] = "manual control CAN adapter connect failed"
+            self._control_udp_connected = False
+            self._device_errors["control_udp"] = "manual control UDP connect failed"
             return False
-        self._control_can_connected = True
-        self._device_errors.pop("control_can", None)
+        self._control_udp_connected = True
+        self._device_errors.pop("control_udp", None)
         return True
 
     def _ensure_gripper(self) -> bool:
         if self._gripper is not None:
             return True
-        if not self._ensure_control_can():
+        if not self._ensure_control_udp():
             self._device_errors["gripper"] = self._device_errors.get(
-                "control_can", "manual control CAN unavailable"
+                "control_udp", "manual control UDP unavailable"
             )
             return False
         try:
             from gripper.gripper import Gripper
 
-            self._gripper = Gripper(self._control_can)
+            self._gripper = Gripper(self._control_udp)
             return True
         except Exception as exc:  # pragma: no cover - hardware boundary
             self._device_errors["gripper"] = str(exc)
@@ -184,15 +186,19 @@ class HardwareRecognitionRuntime:
             self._device_errors["sample_can"] = str(exc)
             return False
 
+    def _control_udp_configured(self) -> bool:
+        """夹爪/灯光 UDP 上报通道是否已启用。"""
+        return bool(CONTROL_UDP_CONFIG.get("enabled"))
+
     def _ensure_light(self) -> bool:
         if self._light_device is not None:
             return True
-        if not self._ensure_control_can():
+        if not self._ensure_control_udp():
             self._device_errors["light"] = self._device_errors.get(
-                "control_can", "manual control CAN unavailable"
+                "control_udp", "manual control UDP unavailable"
             )
             return False
-        self._light_device = self._control_can
+        self._light_device = self._control_udp
         self.light_state["online"] = True
         return True
 
@@ -286,7 +292,7 @@ class HardwareRecognitionRuntime:
                 self.light_state["online"] = True
                 self._device_errors.pop("light", None)
             else:
-                errors["light"] = self._device_errors.get("light", "light CAN connect failed")
+                errors["light"] = self._device_errors.get("light", "light UDP connect failed")
         else:
             errors["light"] = self._device_errors.get("light", "light device not provided")
 
@@ -298,8 +304,8 @@ class HardwareRecognitionRuntime:
         elif not robot_ok:
             errors["sample_can"] = "sample-can output needs the robot arm connection"
 
-        if "control_can" in self._device_errors:
-            errors.setdefault("control_can", self._device_errors["control_can"])
+        if "control_udp" in self._device_errors:
+            errors.setdefault("control_udp", self._device_errors["control_udp"])
         self._device_errors = errors
         health = evaluate_health(
             {"robot_arm": robot_ok, "camera": camera_ok, "gripper": gripper_ok}
@@ -333,7 +339,7 @@ class HardwareRecognitionRuntime:
                 "status": "rejected",
                 "success": False,
                 "failure_reason": "gripper_failed",
-                "message": "configure and connect the CAN gripper before grasping",
+                "message": "configure and connect the gripper UDP channel before grasping",
             }
         return None
 
@@ -817,12 +823,12 @@ class HardwareRecognitionRuntime:
             except Exception:
                 pass
             self._gripper_connected = False
-        if self._control_can is not None:
+        if self._control_udp is not None:
             try:
-                self._control_can.disconnect()
+                self._control_udp.disconnect()
             except Exception:
                 pass
-            self._control_can_connected = False
+            self._control_udp_connected = False
             self._light_device = None
             self.light_state["online"] = False
         if self._robot_connected and self._robot is not None:
@@ -863,14 +869,14 @@ class HardwareRecognitionRuntime:
             if not ok:
                 return {"accepted": False, "code": "light_device_error", "message": "light device rejected the command"}
             self.light_state.update({"online": True, "on": on})
-        elif CONTROL_CAN_CONFIG.get("enabled"):
+        elif self._control_udp_configured():
             return {
                 "accepted": False,
                 "code": "light_device_error",
-                "message": self._device_errors.get("control_can", "manual control CAN unavailable"),
+                "message": self._device_errors.get("control_udp", "manual control UDP unavailable"),
             }
         else:
-            # 未配置 CAN 时不接灯，仅回显请求状态，方便前端联调。
+            # 未配置手动控制链路时不接灯，仅回显请求状态，方便前端联调。
             self.light_state.update(changes)
             self.light_state.setdefault("on", False)
             self.light_state["brightness_supported"] = False

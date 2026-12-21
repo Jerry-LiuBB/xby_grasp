@@ -28,7 +28,7 @@ MQTT 二维码识别/抓取使用与 [scripts/grasp_preview_app.py](scripts/gras
 |------|------|------|
 | 机械臂 | RealMan 系列 | 使用 RealMan 官方 Python SDK |
 | 相机 | Intel RealSense D435 | 深度相机 |
-| 夹爪 | 手动控制 CAN 帧（0x204）+ 定制夹持板 | 按 `docs/机械臂手动接口需求V2.xlsx` 的 Byte0 指令控制 |
+| 夹爪 | UDP2CAN 网关输出 + 定制夹持板 | 夹爪/灯光按《UDP2CAN 协议》封装成 13 字节帧发往网关（默认 `192.168.1.141:4001`），字节语义见 `docs/机械臂手动接口需求V2.xlsx` |
 | 控制器 | PC | Windows/Linux，建议配置 GPU |
 
 ## 软件环境
@@ -148,7 +148,7 @@ pip install pyrealsense2
 ## 配置说明
 
 ### 配置文件路径
-`config/system.json` —— 所有可配置参数集中在该文件（机械臂、相机、夹爪、CAN、MQTT、模式、手动、健康判定、算法与训练参数）。
+`config/system.json` —— 所有可配置参数集中在该文件（机械臂、相机、夹爪、UDP 上报、MQTT、模式、手动、健康判定、算法与训练参数）。
 
 `config/config.py` 已改为加载器：读取 `config/system.json` 并把各段导出为 `ROBOT_CONFIG`、`CAMERA_CONFIG` 等常量，业务代码的导入方式不变。路径类字段（键名以 `_path`/`_dir`/`_file` 结尾）写相对项目根目录的路径，加载时自动展开为绝对路径。
 
@@ -194,32 +194,37 @@ CAMERA_CONFIG = {
 
 二维码管线的相机分辨率取自 `config/qr_grasp.local.json` 的 `camera.color_size`（未配置时默认 1280×720）；上述 `CAMERA_CONFIG` 主要用于 `--vision model` 模型管线。
 
-#### 夹爪与手动控制 CAN 配置
+#### 夹爪与灯光（UDP2CAN 输出）配置
 ```python
 GRIPPER_CONFIG = {
     "open_duration_s": 1.0,     # 张开行程时间，到时自动发停止
     "close_duration_s": 1.0,    # 闭合行程时间，到时自动发停止
 }
 
-CONTROL_CAN_CONFIG = {
+CONTROL_UDP_CONFIG = {
     "enabled": True,            # 实机使用前改为 True
-    "interface": "zlgcan",      # zlgcan 驱动 USBCANFD-200U，其它值走 python-can
-    "channel": 0,
-    "device_type": 41,          # ZCAN_USBCANFD_200U
-    "device_index": 0,
-    "bitrate": 500000,          # 仲裁域 500 kbps
-    "fd": True,                 # 设备端使用 CAN FD
-    "data_bitrate": 5000000,    # 数据域 5 Mbps
-    "resistance": 1,
-    "control_id": 0x204,        # 控制帧
-    "feedback_id": 0x3B7,       # 反馈帧
-    "command_period_s": 0.02,   # 20 ms 周期
-    "gripper_codes": {"none": 0x0, "open": 0x1, "close": 0x2, "stop": 0x3},
-    "light_codes": {"off": 0x0, "on": 0x1},
+    "host": "192.168.1.141",    # UDP2CAN 网关 IP
+    "port": 4001,               # UDP2CAN 网关接收端口
+    "local_port": 0,            # 非 0 时监听该端口，接收 0x3B7 反馈
+    "send_period_s": 0.02,      # 周期重发间隔（与原 CAN 控制帧一致）
+    "receive_timeout_s": 0.1,
+    "frame_info": 8,            # 0x08 标准帧 / 0x88 扩展帧
+    "control_id": 676,          # 0x2A4 控制帧
+    "feedback_id": 951,         # 0x3B7 反馈帧
+    "gripper_codes": {"none": 0, "open": 1, "close": 2, "stop": 3},
+    "light_codes": {"off": 0, "on": 1},
 }
 ```
 
-夹爪和灯光共用一帧 CAN 控制报文（[机械臂手动接口需求V2](docs/机械臂手动接口需求V2.xlsx)）：`0x204` 的 Byte0 是夹爪指令（0x0 无效 / 0x1 张开 / 0x2 闭合 / 0x3 停止），Byte1 是灯光指令（0x0 关 / 0x1 开），Byte2~7 预留，20 ms 周期发送；`0x3B7` 是同格式反馈。协议没有位置/限位反馈，开合按配置时长执行，到时自动补发 0x3 停止。原来的 `0x001/0x301` 速度模式舵机协议与 MQTT→CAN 灯光网关已移除。采样罐 `sample_can` 接口通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`，默认 24 V 打开、0 V 关闭），动作类型和脉宽见 `SAMPLE_CAN_CONFIG`；未连接机械臂时返回 `device_not_connected`。
+夹爪和灯光共用一帧 `0x2A4` 控制报文，按《UDP2CAN 协议》封装成 **13 字节定长 UDP 报文**发给网关，由网关转成 CAN 帧：`08 00 00 02 A4 <DATA0..DATA7>`，其中 `DATA0` 是夹爪指令（0 无效 / 1 张开 / 2 闭合 / 3 停止），`DATA1` 是灯光指令（0 关 / 1 开），`DATA2..7` 预留 0。连接后立即发送、指令变化立即补发、默认每 20 ms 重发、断开时补发停止；协议没有位置/限位反馈，开合按 `GRIPPER_CONFIG` 的时长执行，到时自动补发 `stop`。CAN 适配器（USBCANFD-200U、zlgcan）已移除，夹爪与灯光只走 UDP2CAN。
+
+报文示例（夹爪闭合、灯光打开）：
+
+```text
+08 00 00 02 A4 02 01 00 00 00 00 00 00
+```
+
+网关侧建议做 500 ms 失联保护（超过该时间没收到报文就自行停止夹爪并关灯）。现场自检：`python scripts/_test_control_udp.py --host 192.168.1.141 --port 4001`。采样罐 `sample_can` 接口通过机械臂工具端电压脉冲实现（`rm_set_tool_voltage`，默认 24 V 打开、0 V 关闭），动作类型和脉宽见 `SAMPLE_CAN_CONFIG`；未连接机械臂时返回 `device_not_connected`。
 
 #### 手眼标定配置
 ```python
@@ -333,6 +338,24 @@ python scripts/mqtt_test_app.py --hardware
 python scripts/mqtt_test_app.py --broker-host 127.0.0.1
 ```
 
+域控上提供网页调试入口（客户终端只需浏览器，不装 Python；客户前端放一个按钮打开 `http://<域控IP>:8765` 即可）：
+
+```powershell
+# 纯前端模式：不启动本地 runtime/service，只收发 broker 报文，
+# 不会和正在运行的 run_mqtt_service 抢 down/# 或同 client_id 互踢
+python scripts/mqtt_test_app.py --client-only --broker-host 127.0.0.1 --http-host 0.0.0.0
+```
+
+```bash
+# Ubuntu 域控（取 IP：hostname -I；ufw 默认拒绝入站）
+python3 scripts/mqtt_test_app.py --client-only --broker-host 127.0.0.1 --http-host 0.0.0.0 --http-port 8765
+sudo ufw allow 8765/tcp
+```
+
+客户终端浏览器打开 `http://<域控IP>:8765`；域控不需要打开浏览器，也不需要桌面会话，可用 systemd 常驻（示例见交付文档 9.9）。
+
+注意：`--client-only` 下相机预览与“保存/回起始位”不可用（这两项依赖运行服务的进程）；该界面定位为调试入口，不是客户生产前端。未加 `--client-only` 时页面驱动的是本进程内的 Mock/硬件运行时（回环），或本进程自己起的服务（broker 模式），请勿与 `run_mqtt_service` 同机同时使用相同 `module_id`。
+
 前端侧可用示例脚本发送初始化、识别或抓取任务：
 
 ```powershell
@@ -369,7 +392,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 
 说明：
 
-- MQTT 二维码 `recognize` / `grasp` 与 `scripts/grasp_preview_app.py` 行为一致（`QRPreviewRuntime`）；抓取成功后若 CAN 夹爪已连接会执行闭爪。
+- MQTT 二维码 `recognize` / `grasp` 与 `scripts/grasp_preview_app.py` 行为一致（`QRPreviewRuntime`）；抓取成功后若 UDP 夹爪通道已连接会执行闭爪。
 - 抓取几何、速度和 J2 限位常量位于 `scripts/grasp_preview_app.py` 顶部，修改后需重启服务；MQTT 请求中的 `grasp` 参数不覆盖二维码管线参数。
 - 二维码抓取不要求本地配置里的 `motion.enabled`，但需要完整的现场标定 `config/qr_grasp.local.json`（`T_flange_camera`、`T_flange_tcp`、二维码尺寸等）。
 - 原模型孔位流程（`hole_recognize`、`hole_grasp`）需使用 `--runtime hardware --vision model`，不是本次二维码交付的主路径。
@@ -393,7 +416,7 @@ python scripts/run_grasp_once_camera.py --qr-config config\qr_grasp.local.json -
 1. **初始化相机** - 启动 RealSense 相机并配置参数
 2. **初始化检测器** - 加载自定义训练模型或预训练模型
 3. **连接机器人** - 通过 RealMan 官方 Python SDK 建立机械臂连接
-4. **连接夹爪与灯光 CAN** - 建立 CAN 适配器连接并开始 20 ms 周期控制帧发送
+4. **连接夹爪与灯光 UDP** - 绑定 UDP 通道并开始周期上报（连接后立即上报，默认 200 ms 重发）
 5. **物体检测** - 实时检测目标物体
 6. **位姿估计** - 根据检测结果计算物体位姿
 7. **坐标转换** - 将像素坐标转换为机器人坐标
@@ -602,7 +625,7 @@ lora_grasp/
 │   ├── health.py              # 按必需设备清单推导系统整体状态
 │   ├── module_config.py       # 运行期参数配置
 │   ├── sample_can.py          # 采样罐 24 V 脉冲执行
-│   └── control_can.py         # 0x204 手动控制 CAN（夹爪 + 灯光共用）
+│   └── control_udp.py         # 夹爪 + 灯光 UDP2CAN 输出（0x2A4 帧封装）
 ├── camera/
 │   └── realsense_camera.py    # RealSense相机接口
 ├── robot/
@@ -644,7 +667,7 @@ lora_grasp/
 ### 各模块功能
 
 #### config/system.json
-唯一参数文件，按段组织全部可配置参数：`robot`、`camera`、`gripper`、`control_can`、`sample_can`、`calibration`、`object`、`grasp`、`mode`、`manual_joint`、`health`、`detectron2`、`train`、`debug`、`hole_keypoint`、`hole_grasp`、`mqtt`。`config/config.py` 只负责加载与路径展开。
+唯一参数文件，按段组织全部可配置参数：`robot`、`camera`、`gripper`、`control_udp`、`sample_can`、`calibration`、`object`、`grasp`、`mode`、`manual_joint`、`health`、`detectron2`、`train`、`debug`、`hole_keypoint`、`hole_grasp`、`mqtt`。`config/config.py` 只负责加载与路径展开。
 
 #### 系统状态判定（health 段）
 ```json
@@ -669,11 +692,11 @@ lora_grasp/
 - 阻塞式运动结果返回和当前位姿查询
 
 #### gripper/gripper.py
-实现末端夹爪高层控制接口，底层是手动控制 CAN 帧（0x204）：
-- `open()` / `close()` 发送 0x1 / 0x2，按配置时长等待后补发 0x3 停止
-- `stop()` 发送 0x3
-- `get_feedback()` 返回最近一次 0x3B7 反馈
-- 0x204 周期发送与 0x3B7 解析在 `communication/control_can.py`，灯光共用同一设备
+实现末端夹爪高层控制接口，底层是 UDP2CAN 输出：
+- `open()` / `close()` 发送 DATA0=`1` / `2`，按配置时长等待后补发 `3` 停止
+- `stop()` 发送 DATA0=`3`
+- `get_feedback()` 返回网关回传的最近一次 `0x3B7` 反馈（`local_port` 非 0 时）
+- 报文收发在 `communication/control_udp.py`，灯光（DATA1）共用同一帧
 
 #### vision/object_detection.py
 基于 Detectron2 的物体检测模块：
@@ -744,19 +767,19 @@ robot.movej([0, -30, 60, 0, 45, 0], v=30, r=0)
 
 ### 夹爪控制接口
 
-夹爪由手动控制 CAN 帧（0x204 Byte0）驱动，高层接口保持 `open()` / `close()`：
+夹爪由 UDP2CAN 帧的 DATA0 驱动，高层接口保持 `open()` / `close()`：
 
 ```python
 from gripper.gripper import create_gripper
 
 gripper = create_gripper()
 gripper.connect()
-gripper.open()       # 0x204 Byte0 = 0x1，等待 open_duration_s 后发 0x3
-gripper.close()      # 0x204 Byte0 = 0x2，等待 close_duration_s 后发 0x3
-gripper.stop()       # 立即发 0x3
+gripper.open()       # DATA0=1，等待 open_duration_s 后补发 DATA0=3
+gripper.close()      # DATA0=2，等待 close_duration_s 后补发 DATA0=3
+gripper.stop()       # 立即发送 DATA0=3
 ```
 
-0x204/0x3B7 帧定义与解析见 `communication/control_can.py`；灯光通过同一设备的 Byte1 控制。`set_angle`/角度跟随接口已移除。
+报文格式与收发逻辑见 `communication/control_udp.py`；灯光通过同一帧的 DATA1 下发。`set_angle`/角度跟随接口已移除。
 
 ## 坐标系统
 

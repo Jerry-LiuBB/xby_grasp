@@ -2,12 +2,16 @@
 
 启动：
   python scripts/mqtt_test_app.py                # Mock 运行时（纯协议联调）
-  python scripts/mqtt_test_app.py --hardware     # 真实硬件运行时（RealMan + 相机 + CAN）
+  python scripts/mqtt_test_app.py --hardware     # 真实硬件运行时（RealMan + 相机 + UDP 夹爪/灯光）
   python scripts/mqtt_test_app.py --broker-host 127.0.0.1   # 走真实 MQTT broker
 
 浏览器打开 http://127.0.0.1:8765 即可。界面按 20261203 协议发布 down 报文，
 回环 harness 复用 TargetRecognitionMqttService 的完整 _dispatch 流水线，
 响应/事件/心跳作为 up 报文实时回显在报文日志中。
+
+部署在域控、让客户终端只用浏览器访问（界面不与 run_mqtt_service 抢消息）：
+  python scripts/mqtt_test_app.py --client-only --broker-host 127.0.0.1 --http-host 0.0.0.0
+  客户终端打开 http://<域控IP>:8765
 """
 import argparse
 import json
@@ -110,19 +114,44 @@ class LoopbackClient:
 
 
 class MqttTestHarness:
-    """Either drives the service in-process (loopback) or over a real broker."""
+    """Either drives the service in-process (loopback), over a real broker,
+    or — with ``client_only`` — acts as a pure frontend against an already
+    running ``run_mqtt_service.py`` (no local runtime, no down/# consumer)."""
 
     def __init__(self, config: Dict[str, Any], hardware: bool, vision: str,
                  qr_config_path: Optional[str],
-                 broker_host: Optional[str], broker_port: int, log: MqttLog) -> None:
+                 broker_host: Optional[str], broker_port: int, log: MqttLog,
+                 client_only: bool = False) -> None:
         self.log = log
         self.broker_host = broker_host
         self.broker_port = broker_port
+        self.client_only = client_only
         self.module_id = config.get("module_id", "trm-001")
+        self._status_cache: Dict[str, Any] = {}
+        self._frontend = None
+        self._stop = threading.Event()
+        self._threads: List[threading.Thread] = []
+        self._preview_lock = threading.Lock()
+        self._preview_camera_failed = False
         config = dict(config)
         if broker_host:
             config["host"] = broker_host
             config["port"] = broker_port
+
+        if client_only:
+            # 纯前端：只收发 broker 报文，不创建 runtime/service，避免和
+            # 域控上正在运行的 run_mqtt_service 争抢 down/# 或同 client_id 互踢。
+            if not broker_host:
+                raise SystemExit("--client-only 需要同时指定 --broker-host")
+            from communication.protocol import TopicFactory
+
+            self._topics = TopicFactory(
+                module_id=self.module_id,
+                base=config.get("topic_base", "xby/target_recognition/v1"),
+            )
+            self.service = None
+            self.runtime = None
+            return
 
         from config.config import MODE_CONFIG
 
@@ -163,12 +192,23 @@ class MqttTestHarness:
             self.service.client = LoopbackClient(self._on_loopback_publish)
 
         self.service._on_connect(self.service.client, None, {}, 0)
-        self._stop = threading.Event()
-        self._threads: List[threading.Thread] = []
-        self._preview_lock = threading.Lock()
-        self._preview_camera_failed = False
 
     def start(self) -> None:
+        if self.client_only:
+            import paho.mqtt.client as mqtt
+
+            self._frontend = mqtt.Client(client_id=f"mqtt-test-ui-{uuid.uuid4().hex[:8]}")
+            self._frontend.on_message = self._on_broker_message
+            try:
+                self._frontend.connect(self.broker_host, self.broker_port, keepalive=30)
+            except Exception as exc:
+                raise SystemExit(
+                    f"无法连接 MQTT broker {self.broker_host}:{self.broker_port}: {exc}"
+                )
+            self._frontend.loop_start()
+            self._frontend.subscribe(f"{self.topics.prefix}/up/#", qos=1)
+            return
+
         if self.broker_host:
             def serve() -> None:
                 try:
@@ -209,14 +249,19 @@ class MqttTestHarness:
 
     def stop(self) -> None:
         self._stop.set()
-        if self.broker_host and self._frontend is not None:
+        if self.service is not None and self.broker_host:
             try:
                 self.service.client.loop_stop()
                 self.service.client.disconnect()
+            except Exception:
+                pass
+        if self._frontend is not None:
+            try:
                 self._frontend.loop_stop()
                 self._frontend.disconnect()
             except Exception:
                 pass
+            self._frontend = None
 
     # ------------------------------------------------------------------
     # up path
@@ -228,6 +273,11 @@ class MqttTestHarness:
     def _on_broker_message(self, client, userdata, msg) -> None:
         text = msg.payload.decode("utf-8", "replace")
         self.log.publish("up", msg.topic, text)
+        if msg.topic.endswith("/up/status"):
+            try:
+                self._status_cache = json.loads(text).get("payload") or {}
+            except ValueError:
+                pass
 
     # ------------------------------------------------------------------
     # down path
@@ -277,6 +327,12 @@ class MqttTestHarness:
         return robot
 
     def initial_pose_get(self) -> Dict[str, Any]:
+        if self.client_only:
+            return {
+                "saved": None,
+                "current": None,
+                "note": "client-only 模式：起始位保存/回位请通过运行服务的进程操作",
+            }
         runtime = self.runtime
         saved = (getattr(runtime, "qr_config", {}) or {}).get("initial_pose")
         current = None
@@ -289,6 +345,8 @@ class MqttTestHarness:
         return {"saved": saved, "current": current}
 
     def initial_pose_save(self) -> Dict[str, Any]:
+        if self.client_only:
+            return {"ok": False, "error": "client-only 模式不支持保存起始位"}
         runtime = self.runtime
         robot = self._pose_robot()
         if robot is None:
@@ -307,6 +365,8 @@ class MqttTestHarness:
         return {"ok": True, "saved": cfg["initial_pose"]}
 
     def initial_pose_move(self) -> Dict[str, Any]:
+        if self.client_only:
+            return {"ok": False, "error": "client-only 模式不支持回起始位"}
         runtime = self.runtime
         robot = self._pose_robot()
         if robot is None:
@@ -384,9 +444,13 @@ class MqttTestHarness:
 
     @property
     def topics(self):
-        return self.service.topics
+        if self.service is not None:
+            return self.service.topics
+        return self._topics
 
     def status(self) -> Dict[str, Any]:
+        if self.client_only:
+            return self._status_cache or {"system_state": "unknown", "operation_mode": None}
         try:
             return self.runtime.status()
         except Exception:
@@ -814,9 +878,9 @@ async function loadInitialPose(){
   try{
     const d=await fetch('/api/initial_pose').then(r=>r.json());
     const p=d.saved;
-    $('init-pose-text').textContent=p
+    $('init-pose-text').textContent=d.note||(p
       ?'已保存（参数文件）: ['+p.map(v=>(+v).toFixed(3)).join(', ')+']'
-      :'未保存：点「保存当前为起始位」把当前姿态写入参数文件';
+      :'未保存：点「保存当前为起始位」把当前姿态写入参数文件');
   }catch(_){$('init-pose-text').textContent='';}
 }
 $('btn-pose-save').onclick=async()=>{
@@ -855,7 +919,7 @@ $('btn-preview-toggle').onclick=()=>{
         previewURL=URL.createObjectURL(b);
         $('preview').src=previewURL;
       })
-      .catch(()=>{$('preview-info').textContent='预览获取失败，服务可能已重启';});
+      .catch(()=>{$('preview-info').textContent='预览不可用（client-only 模式或相机未连接）';});
   };
   tick();
   const start=()=>{if(previewTimer)clearInterval(previewTimer);
@@ -905,6 +969,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/initial_pose":
             self._send_json(self.harness.initial_pose_get())
         elif path == "/api/preview":
+            if self.harness.client_only:
+                self._send_json({"error": "client-only 模式无相机预览"}, 503)
+                return
             data = self.harness.preview_jpeg()
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
@@ -950,6 +1017,18 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     data = json.dumps({"kind": "log", "item": item}, ensure_ascii=False)
                     self.wfile.write(("data: " + data + "\n\n").encode("utf-8"))
+                    # up/status 同时推一条 status 事件，页面顶栏状态才能实时刷新
+                    # （client-only 模式下状态完全来自已运行服务的 retained 报文）。
+                    if item.get("dir") == "up" and item.get("topic", "").endswith("/up/status"):
+                        try:
+                            payload = json.loads(item.get("payload") or "{}").get("payload")
+                        except ValueError:
+                            payload = None
+                        if isinstance(payload, dict):
+                            self.wfile.write(
+                                ("data: " + json.dumps({"kind": "status", "payload": payload},
+                                                       ensure_ascii=False) + "\n\n").encode("utf-8")
+                            )
                     self.wfile.flush()
             except (ConnectionAbortedError, BrokenPipeError, OSError):
                 pass
@@ -1006,6 +1085,8 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description="模拟 MQTT 前端测试界面")
     parser.add_argument("--http-port", type=int, default=8765)
+    parser.add_argument("--http-host", default="127.0.0.1",
+                        help="HTTP 绑定地址；域控对外提供界面时用 0.0.0.0")
     parser.add_argument("--module-id", default=None, help="默认取 MQTT_CONFIG.module_id")
     parser.add_argument("--topic-base", default=None)
     parser.add_argument("--hardware", action="store_true", help="使用真实硬件运行时")
@@ -1014,6 +1095,8 @@ def main() -> None:
                         help="QR 标定配置文件（默认 config/qr_grasp.local.json，与 grasp_preview_app 一致）")
     parser.add_argument("--broker-host", default=None, help="可选：连接真实 MQTT broker 而非回环")
     parser.add_argument("--broker-port", type=int, default=1883)
+    parser.add_argument("--client-only", action="store_true",
+                        help="纯前端模式：只收发 broker 报文，不启动本地 runtime/service（需 --broker-host）")
     args = parser.parse_args()
 
     from config.config import MQTT_CONFIG
@@ -1026,16 +1109,22 @@ def main() -> None:
 
     log = MqttLog()
     harness = MqttTestHarness(config, args.hardware, args.vision, args.qr_config,
-                              args.broker_host, args.broker_port, log)
+                              args.broker_host, args.broker_port, log,
+                              client_only=args.client_only)
     harness.start()
 
     Handler.log = log
     Handler.harness = harness
-    server = ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler)
+    server = ThreadingHTTPServer((args.http_host, args.http_port), Handler)
 
     mode = "broker %s:%d" % (args.broker_host, args.broker_port) if args.broker_host else "回环（无需 broker）"
-    runtime = "硬件运行时" if args.hardware else "Mock 运行时"
+    if args.client_only:
+        runtime = "纯前端（不启动本地 runtime）"
+    else:
+        runtime = "硬件运行时" if args.hardware else "Mock 运行时"
     print(f"MQTT 模拟测试台: http://127.0.0.1:{args.http_port}  [{mode}] [{runtime}]")
+    if args.http_host not in ("127.0.0.1", "localhost"):
+        print(f"局域网访问: http://<本机IP>:{args.http_port}  （绑定 {args.http_host}）")
     print("Ctrl+C 退出")
     try:
         server.serve_forever()

@@ -47,7 +47,8 @@ _SETTINGS = load_system_config()
 ROBOT_CONFIG = _SETTINGS["robot"]
 CAMERA_CONFIG = _SETTINGS["camera"]
 GRIPPER_CONFIG = _SETTINGS["gripper"]
-CONTROL_CAN_CONFIG = _SETTINGS["control_can"]
+# 夹爪/灯光手动控制：UDP JSON 上报给客户控制器（不再使用 CAN）
+CONTROL_UDP_CONFIG = _SETTINGS.get("control_udp", {"enabled": False})
 SAMPLE_CAN_CONFIG = _SETTINGS["sample_can"]
 CALIBRATION_CONFIG = _SETTINGS["calibration"]
 OBJECT_CONFIG = _SETTINGS["object"]

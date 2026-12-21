@@ -4,5 +4,4 @@ opencv-python==4.9.0.80
 pyrealsense2>=2.55,<3
 zxing-cpp>=2.2,<3
 paho-mqtt==1.6.1
-python-can>=4.3,<5
 Robotic_Arm

@@ -210,7 +210,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_B
 
 支持 stop、emergency_stop、task cancel 和超时停止。中止后不续接旧轨迹，需 reset 后提交新的任务；停止失败则进入 fault，需重新检查和 initialize。MQTT 自动任务在后台执行，控制消息可在阻塞运动时被处理。同一服务进程缓存最近 100 个任务结果，重复 task_id 不重做抓取；重启会清除缓存，前端应使用新的唯一 task_id，不重放旧运动请求。
 
-运动仅检查配置的 TCP 位置边界、单段位移、旋转及到位误差，不做机械臂全连杆碰撞规划。夹爪速度指令的应答只表示 CAN 报文已发送，结果保留 `grasp_verified=null`，实际抓牢需后续加夹爪反馈或提起后的检测。完成提升后保持夹爪状态，后续放置动作由上层任务安排。
+运动仅检查配置的 TCP 位置边界、单段位移、旋转及到位误差，不做机械臂全连杆碰撞规划。夹爪指令的应答只表示 UDP 报文已发出，结果保留 `grasp_verified=null`，实际抓牢需后续加夹爪反馈或提起后的检测。完成提升后保持夹爪状态，后续放置动作由上层任务安排。
 
 ### 6.1 手动关节与点动
 
@@ -236,11 +236,17 @@ python examples/mqtt_frontend_demo.py --task sample_can --action motor1_extend
 
 采样罐执行机构的 CAN 帧格式尚未随协议提供，需在 `config/config.py` 的 `SAMPLE_CAN_CONFIG` 中填入 `can_id`、`high_data`、`low_data` 并设 `enabled=true`；未配置时模块返回 `device_not_connected`，不会猜测报文。
 
-### 6.3 夹爪与灯光 CAN 控制
+### 6.3 夹爪与灯光控制（UDP 上报）
 
-按 [机械臂手动接口需求V2](机械臂手动接口需求V2.xlsx)「导航控制」页，夹爪和灯光共用一帧手动控制报文：`0x204`（标准帧 8 字节，20 ms 周期）的 Byte0 为夹爪指令（0x0 无效 / 0x1 张开 / 0x2 闭合 / 0x3 停止），Byte1 为灯光指令（0x0 关闭 / 0x1 打开），Byte2~7 预留；`0x3B7` 是同格式反馈。波特率 500 kbps，设备端使用 CAN FD（`CONTROL_CAN_CONFIG` 中仲裁域 500 kbps、数据域 5 Mbps）。
+按 [机械臂手动接口需求V2](机械臂手动接口需求V2.xlsx)「导航控制」页的字节语义，夹爪和灯光由同一帧 `0x2A4` 控制报文下发。现场电脑无法使用 CAN，因此按《UDP2CAN 协议》把该帧封装成 13 字节定长 UDP 报文发给网关（默认 `192.168.1.141:4001`），由网关转成 CAN 帧：`08 00 00 02 A4 <DATA0..DATA7>`，`DATA0` 为夹爪指令（0 无效 / 1 张开 / 2 闭合 / 3 停止），`DATA1` 为灯光指令（0 关闭 / 1 打开）。
 
-开合行程时间在 `GRIPPER_CONFIG` 中配置，到时自动补发 0x3 停止；把 `CONTROL_CAN_CONFIG["enabled"]` 设为 `true` 并选择 `interface/channel` 后，初始化会连接 CAN 并开始 20 ms 周期发送。原来的 `0x001/0x301` 速度模式舵机协议和 MQTT→CAN 灯光网关已移除。现场自检用 `python scripts/_test_control_can.py`（张开/闭合/灯光）。
+报文示例（夹爪闭合、灯光打开）：
+
+```text
+08 00 00 02 A4 02 01 00 00 00 00 00 00
+```
+
+开合行程时间在 `GRIPPER_CONFIG` 中配置，到时自动补发停止；`CONTROL_UDP_CONFIG` 中设置网关 `host`/`port` 与 `control_id`/`feedback_id`（可留 `local_port` 接收 `0x3B7` 反馈），连接后立即发送、指令变化立即补发、默认 20 ms 周期重发、断开补发停止。现场自检用 `python scripts/_test_control_udp.py`（张开/闭合/灯光），完整协议与网关要求见交付文档 7.6。
 
 ## 7. 验证
 

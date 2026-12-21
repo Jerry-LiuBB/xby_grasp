@@ -77,10 +77,10 @@ class QRRecognitionRuntime(HardwareRecognitionRuntime):
             gripper_ok = False
             errors["gripper"] = str(exc)
         if not gripper_ok:
-            errors.setdefault("gripper", self._device_errors.get("gripper", "gripper CAN not configured"))
+            errors.setdefault("gripper", self._device_errors.get("gripper", "gripper UDP channel not configured"))
         try:
             if not self._ensure_light():
-                errors.setdefault("light", self._device_errors.get("light", "light CAN unavailable"))
+                errors.setdefault("light", self._device_errors.get("light", "light UDP channel unavailable"))
         except Exception as exc:
             errors["light"] = str(exc)
         for device in ("robot_arm", "depth_camera", "gripper"):
@@ -466,7 +466,7 @@ class QRPreviewRuntime(QRRecognitionRuntime):
     interactive preview does: multi-frame median QR recognition, the fixed
     operator-given grasp geometry (solve_target), seeded IK search, joint-walk
     to hover and 10 mm straight-line entry (line_move).  After a successful
-    grasp the gripper is closed if the CAN gripper is connected.
+    grasp the gripper is closed if the UDP gripper channel is connected.
     """
 
     def __init__(self, *args, **kwargs):

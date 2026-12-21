@@ -21,7 +21,7 @@ class SystemConfigTests(unittest.TestCase):
         self.assertIn("required_devices", config.HEALTH_CONFIG)
         self.assertEqual(config.MODE_CONFIG["manual_joint_count"], 6)
         self.assertEqual(config.MQTT_CONFIG["module_id"], "trm-001")
-        self.assertGreater(config.CONTROL_CAN_CONFIG["command_period_s"], 0)
+        self.assertGreaterEqual(config.CONTROL_UDP_CONFIG["send_period_s"], 0)
 
     def test_relative_paths_expanded_to_project_root(self):
         path = config.DETECTRON2_CONFIG["custom_model_path"]

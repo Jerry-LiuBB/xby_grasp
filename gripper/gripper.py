@@ -1,14 +1,15 @@
-"""夹爪控制：走手动接口 0x204 的 Byte0 指令。
+"""夹爪控制：走手动接口 UDP 上报的夹爪指令。
 
 机械臂手动接口需求V2 把夹爪从 CAN 速度模式舵机改成「控制接口」的字节指令：
-0x1 张开 / 0x2 闭合 / 0x3 停止。协议没有位置/限位反馈，开合行程仍按时间
-估算，到时后自动补发 0x3，避免电机堵转。
+0x1 张开 / 0x2 闭合 / 0x3 停止。现场电脑无法使用 CAN 时，这些指令以 UDP
+JSON 上报给客户控制器，由控制器驱动夹爪。协议没有位置/限位反馈，开合行程
+仍按时间估算，到时后自动补发停止，避免电机堵转。
 """
 
 import time
 from typing import Any, Dict, Optional
 
-from config.config import CONTROL_CAN_CONFIG, GRIPPER_CONFIG
+from config.config import CONTROL_UDP_CONFIG, GRIPPER_CONFIG
 
 
 class Gripper:
@@ -65,8 +66,9 @@ class Gripper:
 
 
 def create_gripper() -> Gripper:
-    if not CONTROL_CAN_CONFIG.get("enabled"):
+    """按 ``control_udp.enabled`` 创建夹爪；未启用时返回不可用夹爪。"""
+    if not CONTROL_UDP_CONFIG.get("enabled"):
         return Gripper()
-    from communication.control_can import ControlCanDevice
+    from communication.control_udp import ControlUdpDevice
 
-    return Gripper(ControlCanDevice(CONTROL_CAN_CONFIG))
+    return Gripper(ControlUdpDevice(CONTROL_UDP_CONFIG))
