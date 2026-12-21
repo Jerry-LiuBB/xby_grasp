@@ -77,7 +77,7 @@ python scripts/qr_tool.py preview --image assets/qr/can_1.png
 
 ## 3. 标定文件与坐标约定
 
-复制 [示例配置](../config/qr_grasp.example.json)，本地实测文件默认不提交到 Git：
+`config/qr_grasp.example.json` 现已包含出厂标定（`CAN_A`）且 `motion.enabled=true`，可直接用于识别/抓取测试；重新标定时复制为本地文件，实测文件默认不提交到 Git：
 
 ```powershell
 Copy-Item config/qr_grasp.example.json config/qr_grasp.local.json
@@ -116,6 +116,24 @@ T_base_tcp_target = T_base_center × T_center_tcp[CAN_A 或 CAN_B]
 RealMan 的活动工作坐标系应设为基座系。若控制器活动工具是 `Arm_Tip`（零偏置），`T_sdk_tcp` 必须填单位阵；若已把工具坐标系设成夹爪 TCP，则填 `T_flange_tcp`。`robot_pose_frame` 默认 `tcp`，表示读取夹爪 TCP；设为 `flange` 表示读取法兰。相机外参必须对应彩色光学系。更换 TCP、相机安装位置、工具坐标系、工作系或标签位置后应重新标定。
 
 CAD 装配文件中的模型为 RML63-B-V 机械臂、CYBot-01-JXZ-01 机械爪模块和 D435i 相机。CAD 的零件原点/装配原点不是控制用的 TCP，`T_flange_tcp` 必须定义在两侧夹持板与罐体支架凹槽的嵌合中心，并按第 5 节示教读取；`T_flange_camera` 应以 D435 彩色光学系为准，用第 4 节手眼标定求解。不要直接把 STEP 中某个零件的原点当作 TCP 或相机光心。
+
+### 3.1 一体化标定向导（推荐给现场客户）
+
+`scripts/qr_calibrate.py` 把「量尺寸 → 手眼 → 抓取示教 → 开启抓取」串成一次交互流程，全程只读取机械臂位姿，不会自动运动（移动机械臂用 `grasp_preview_app.py` 或 MQTT 手动点动）：
+
+```powershell
+python scripts\qr_calibrate.py --config config\qr_grasp.local.json --payload CAN_A
+```
+
+步骤与需要手动测量的数据：
+
+1. **码区边长**：用卡尺量二维码黑色码区外边长（mm），回车使用当前值；修改尺寸会作废旧的手眼标定；
+2. **TCP 距离**：用直尺量法兰面到夹爪闭合中心的距离（mm），写入 `T_flange_tcp` 的 Z；
+3. **手眼标定**：把二维码和罐子固定，手动拨杆摆 6~9 个不同姿态（距离 0.3~0.6 m、绕至少两个轴旋转），每个姿态停稳后按 `S`，按 `D` 结束后自动解算并校验一致性（>5 mm 或 >2° 会提示重采）；
+4. **抓取示教**：手动把夹爪摆到正确抓取位（指尖对准罐子两侧孔位、闭合方向与二维码 X 轴平行、沿二维码 Z 轴正对罐心），按 `S` 自动计算 `T_center_tcp` 并做一次抓取位姿校验；
+5. **开启抓取**：按提示决定是否把 `motion.enabled` 置为 `true`。
+
+标定结果写入 `config/qr_grasp.local.json`（不存在时自动从 `config/qr_grasp.example.json` 复制一份作为起点）。完成后建议先做接近校验：把 `grasp_runtime.stop_short_m` 设为 `0.30` 跑一次抓取，确认夹爪正对罐子后再改回 `0.0`。
 
 ## 4. 提供手眼数据，或用观测求解
 

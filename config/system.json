@@ -103,7 +103,8 @@
     "manual_joint_count": 6,
     "manual_jog_period_s": 0.05,
     "manual_jog_deg_per_s_per_percent": 0.2,
-    "manual_jog_max_step_deg": 0.60
+    "manual_jog_max_step_deg": 0.60,
+    "manual_jog_timeout_s": 1.5
   },
   "manual_joint": {
     "target_joints_deg": [0, -20, 90, 0, 50, 0],

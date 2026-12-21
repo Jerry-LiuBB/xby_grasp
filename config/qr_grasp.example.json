@@ -1,73 +1,222 @@
 {
   "schema_version": 1,
-  "calibration_version": "unconfigured",
-  "robot_pose_frame": "tcp",
-  "T_flange_camera": null,
-  "T_flange_tcp": null,
-  "gripper": {
-    "open_length_m": 0.30,
-    "closed_length_m": 0.25,
-    "approach_clearance_m": 0.02
+  "calibration_version": "qr_20261206_232453",
+  "robot_pose_frame": "flange",
+  "camera": {
+    "color_size": [
+      1920,
+      1080
+    ]
   },
+  "T_flange_camera": [
+    [
+      0.0,
+      -1.0,
+      0.0,
+      0.087876
+    ],
+    [
+      1.0,
+      0.0,
+      0.0,
+      -0.031628
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      -0.015101
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "T_flange_tcp": [
+    [
+      1.0,
+      0.0,
+      0.0,
+      0.0012
+    ],
+    [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      0.28125
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "T_sdk_tcp": [
+    [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
   "detector": {
     "max_reprojection_error_px": 2.0,
-    "min_edge_px": 45,
+    "min_edge_px": 28,
     "max_tilt_deg": 60,
     "min_distance_m": 0.15,
     "max_distance_m": 1.5,
-    "max_depth_error_m": 0.025,
-    "ambiguity_error_gap_px": 0.15,
-    "ambiguity_rotation_deg": 12
+    "max_depth_error_m": 0.04,
+    "ambiguity_error_gap_px": 0.05,
+    "ambiguity_rotation_deg": 12,
+    "prefer_horizontal_normal": true
   },
   "motion": {
-    "enabled": false,
-    "workspace_min_m": null,
-    "workspace_max_m": null,
-    "move_speed_percent": 10,
-    "grasp_speed_percent": 5,
+    "enabled": true,
+    "workspace_min_m": [
+      -2.0,
+      -2.0,
+      -2.0
+    ],
+    "workspace_max_m": [
+      2.0,
+      2.0,
+      2.0
+    ],
+    "move_speed_percent": 3,
+    "grasp_speed_percent": 2,
     "settle_seconds": 0.5,
-    "stable_frame_count": 3,
+    "stable_frame_count": 5,
     "max_stability_translation_m": 0.003,
     "max_stability_rotation_deg": 3,
     "max_relocalization_translation_m": 0.015,
     "max_relocalization_rotation_deg": 5,
-    "max_tcp_step_m": 0.3,
-    "max_tcp_rotation_deg": 60,
-    "joint_2_index": 1,
-    "joint_2_max_deg": 95,
-    "joint_limit_margin_deg": 1,
-    "require_joint_2_prediction": true
+    "max_tcp_step_m": 0.35,
+    "max_tcp_rotation_deg": 60
+  },
+  "grasp_runtime": {
+    "target_id": "CAN_A",
+    "move_speed_percent": 5,
+    "grasp_speed_percent": 6,
+    "step_m": 0.03,
+    "final_step_m": 0.02,
+    "recognize_timeout_ms": 10000,
+    "search_offsets_m": [
+      [0.0, 0.0, 0.08],
+      [0.08, 0.0, 0.0],
+      [-0.08, 0.0, 0.0],
+      [0.0, 0.08, 0.0],
+      [0.0, -0.08, 0.0],
+      [0.0, 0.0, -0.06]
+    ],
+    "aim_standoffs": [
+      [1.0, 0.0, 0.35, 0.34],
+      [1.0, 0.0, 0.50, 0.40],
+      [0.9, 0.0, 0.30, 0.36]
+    ],
+    "marker_hint_m": [-0.507, 0.020, 0.4975],
+    "enter_distance_m": 0.16,
+    "pre_standoff_m": 0.16,
+    "max_joint_step_deg": 30,
+    "max_aim_joint_step_deg": 60,
+    "max_j2_deg": 100,
+    "stop_short_m": 0.0
   },
   "cans": {
     "CAN_A": {
       "can_type": "can_a",
-      "marker_size_m": 0.021724137931034484,
-      "size_verified": false,
-      "calibrated": false,
-      "T_marker_tcp": null,
-      "T_center_tcp": null,
-      "grasp_center_offset_marker_m": [-0.05, 0.0, 0.0],
-      "approach_offset_marker_m": null,
-      "approach_offset_tcp_m": null,
-      "approach_axis_marker": [1.0, 0.0, 0.0],
-      "approach_distance_m": null,
-      "lift_offset_base_m": null,
-      "notes": "QR is on the right support bracket. approach_axis_marker points away from the can along the gripper closing axis; measure the distance after teaching, or fill approach_offset_tcp_m directly."
+      "marker_size_m": 0.021724137931034483,
+      "size_verified": true,
+      "calibrated": true,
+      "T_marker_tcp": [
+        [
+          -0.01425322892090488,
+          0.9941677981482594,
+          0.10689824409395123,
+          -0.10477956731557547
+        ],
+        [
+          -0.9850541386076654,
+          -0.032314422052313385,
+          0.16918664882116147,
+          -0.00148046196204904
+        ],
+        [
+          0.17165427311092005,
+          -0.10288910171863025,
+          0.9797696888913715,
+          -0.054261283529968174
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "approach_offset_tcp_m": [
+        0.0,
+        0.0,
+        -0.08
+      ],
+      "approach_axis_marker": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "approach_distance_m": 0.108,
+      "lift_offset_base_m": [
+        0.0,
+        0.0,
+        0.1
+      ],
+      "notes": "30mm printed label at original scale; symbol size verified. Camera offset is given in the flange/tool0 frame: X+8cm, Y-2cm, Z-1cm, optical X right/Y down/Z forward. QR is on the bracket front, normal forward; grasp point is the CAN CENTER, 10.8cm from the tag along the horizontal normal (measured from the operator-verified grasp pose on 1210). T_flange_tcp: gripper center is 25cm from the flange per operator measurement. Motion workspace is effectively unlimited (+-2m)."
     },
     "CAN_B": {
       "can_type": "can_b",
-      "marker_size_m": 0.021724137931034484,
-      "size_verified": false,
+      "marker_size_m": 0.021724137931034483,
+      "size_verified": true,
       "calibrated": false,
       "T_marker_tcp": null,
-      "T_center_tcp": null,
-      "grasp_center_offset_marker_m": [-0.05, 0.0, 0.0],
-      "approach_offset_marker_m": null,
       "approach_offset_tcp_m": null,
-      "approach_axis_marker": [1.0, 0.0, 0.0],
-      "approach_distance_m": null,
-      "lift_offset_base_m": null,
-      "notes": "Independent marker-to-TCP calibration for this can type; same bracket-side QR placement."
+      "approach_axis_marker": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "approach_distance_m": 0.08,
+      "lift_offset_base_m": [
+        0.0,
+        0.0,
+        0.1
+      ],
+      "notes": "Verify the B can's QR offset independently; do not reuse CAN_A without checking."
     }
   }
 }

@@ -25,8 +25,11 @@ from vision.qr_pose import QRPoseDetector
 
 def calibrated_config():
     config = load_config()
-    config.update(calibration_version="test_fixture", T_flange_camera=np.eye(4).tolist(), T_flange_tcp=np.eye(4).tolist())
-    config["motion"].update(enabled=True, workspace_min_m=[-1,-1,0], workspace_max_m=[1,1,1], settle_seconds=0)
+    # 测试用例按 TCP 位姿语义构造观测，避免依赖模板文件的 robot_pose_frame
+    config.update(calibration_version="test_fixture", robot_pose_frame="tcp",
+                  T_flange_camera=np.eye(4).tolist(), T_flange_tcp=np.eye(4).tolist())
+    config["motion"].update(enabled=True, workspace_min_m=[-1,-1,0], workspace_max_m=[1,1,1],
+                            settle_seconds=0, stable_frame_count=3)
     for index, can in enumerate(config["cans"].values()):
         offset = np.eye(4)
         offset[:3, 3] = [index*0.02,0,-0.1]
@@ -42,6 +45,20 @@ def explicit_center_config():
         can["grasp_center_offset_marker_m"] = [-0.05, 0, 0]
         can["approach_offset_marker_m"] = [0, 0, -0.08]
     return config
+
+
+class CalibrationWizardTests(unittest.TestCase):
+    def test_apply_tcp_distance_updates_only_z(self):
+        from scripts.qr_calibrate import apply_tcp_distance
+
+        config = load_config()
+        helper = config["T_flange_tcp"]
+        apply_tcp_distance(config, 275)
+        self.assertAlmostEqual(config["T_flange_tcp"][2][3], 0.275)
+        self.assertEqual(config["T_flange_tcp"][0][3], helper[0][3])
+        self.assertEqual(config["T_flange_tcp"][1][3], helper[1][3])
+        with self.assertRaises(ValueError):
+            apply_tcp_distance(config, 0)
 
 
 class QRGeometryTests(unittest.TestCase):
@@ -140,8 +157,10 @@ class QRGeometryTests(unittest.TestCase):
         config["motion"]["workspace_max_m"]=[.01,.01,.1]
         with self.assertRaisesRegex(ValueError,"workspace"):
             plan_grasp(config,detected,[0,0,.3,0,0,0])
+        disabled = load_config()
+        disabled["motion"]["enabled"] = False
         with self.assertRaises(ValueError):
-            validate_motion_config(load_config())
+            validate_motion_config(disabled)
 
     def test_sdk_tool_frame_identity_and_tcp_conversion(self):
         class FakeRobot:

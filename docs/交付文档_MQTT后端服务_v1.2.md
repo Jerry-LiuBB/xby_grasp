@@ -95,6 +95,27 @@
 - 未列入清单的设备异常只写入 `device_errors`，不影响整体状态（例如现场不接夹爪时仍可判定为就绪）；
 - `control initialize` 的 `accepted` 按同一清单判定，避免"必需设备缺失但返回成功"的模糊状态。
 
+#### 1.4.3 `qr_grasp.example.json` 同步出厂标定
+
+- `config/qr_grasp.example.json` 已写入与 `config/qr_grasp.local.json` 相同的出厂标定参数（仅 `motion.enabled` 不同，example 为 `true`）；
+- 客户用默认 `--qr-config` 启动即可直接测试识别与抓取，无需先做标定；
+- 该标定与出厂硬件强绑定，客户更换相机安装/夹爪/二维码尺寸时需重新标定（见 4.3）。
+
+#### 1.4.4 新增现场标定向导 `scripts/qr_calibrate.py`
+
+- 串起「码区边长（卡尺）→ 法兰到夹爪距离（直尺）→ 手眼标定（6~9 个姿态）→ 抓取示教 → 开启 motion.enabled」；
+- 全程只读取机械臂位姿，不发送运动指令，移动机械臂由客户用拨杆完成；
+- 手眼解算复用原 `qr_tool` 的算法并自动校验样本一致性（>5 mm 或 >2° 提示重采）；
+- 抓取示教完成后自动做一次 `plan_grasp` 位姿校验，失败时提示检查示教姿态。
+
+#### 1.4.5 点动链路健壮性修复
+
+针对现场“拨杆回中不停止 / 前端下发没反应”的日志分析结果（前端约 19 条/秒洪泛、`hold` 在回调线程 join、点动无失联保护）修复：
+
+- `jog_controller.py`：`hold` 改为只置停止标志（不再 join），新增 `manual_jog_timeout_s` 看门狗（默认 1.5 s），超时/失败通过回调同步运行时状态；
+- `hardware_runtime.py`：相同拨杆状态幂等返回（`duplicate: true`）、不重启线程，`service` 侧跳过重复的状态发布；
+- `system.json`：`mode.manual_jog_timeout_s` 新增，可按现场前端发包频率调整。
+
 ---
 
 ## 2 交付物清单
@@ -119,8 +140,9 @@
 | `config/system.json` | 唯一参数文件：机械臂、相机、夹爪、CAN、MQTT、模式、手动、健康判定、算法与训练参数 |
 | `config/config.py` | 加载 `system.json` 并导出为模块常量（含相对路径展开） |
 | `communication/health.py` | 按 `health.required_devices` 推导系统整体状态 |
-| `config/qr_grasp.example.json` | 二维码标定配置模板（现场需复制为 `config/qr_grasp.local.json` 并填入实测标定） |
+| `config/qr_grasp.example.json` | 二维码配置（已含出厂标定与抓取参数，可直接用于测试；现场重标时复制为 `config/qr_grasp.local.json` 再改） |
 | `scripts/grasp_preview_app.py` | 操作员验证的识别抓取管线（也是抓取几何常量所在处） |
+| `scripts/qr_calibrate.py` | 现场标定向导（量尺寸 + 手眼 + 抓取示教，全程只读位姿不自动运动） |
 | `scripts/auto_grasp.py` | 识别/逆解等基础函数 |
 | `docs/MQTT接口通信协议_V0.3.md` | 模式切换、手动关节、配置、光源等基础协议（完整自包含版本） |
 | `docs/MQTT接口通信协议（20261203新增）.pdf` | 摇杆点动（jog）与采样罐（sample_can）接口协议 |
@@ -182,21 +204,31 @@ V1.2 起所有可配置参数集中在 `config/system.json`，`config/config.py`
    - `heartbeat_interval_s`：心跳周期，默认 2 秒。
 3. `CONTROL_CAN_CONFIG`：现场 CAN 适配器通道、位速率等，默认已按 USBCANFD-200U 配置；夹爪与灯光共用该设备，不使用夹爪/灯光时将 `enabled` 设为 `false`。
 4. `SAMPLE_CAN_CONFIG`：采样罐动作电平类型与脉宽，默认 24 V 脉冲、各动作脉宽按 20261203 协议。
-5. `MODE_CONFIG`：手动模式速度上限（默认 30%）、点动周期与角速度系数。
+5. `MODE_CONFIG`：手动模式速度上限（默认 30%）、点动周期与角速度系数，以及点动失联看门狗 `manual_jog_timeout_s`（默认 1.5 s）。
 6. `manual_joint` 段：手动关节绝对运动的目标角（度）、速度与 blend，请求不带 `joints` 时读取；每次请求重新读文件，改完立即生效。
 7. `health` 段：`required_devices` 选择系统整体状态由哪些设备决定（`robot_arm` / `camera` / `gripper`，见 4.5）。
 
-### 4.3 配置并完成二维码标定（`config/qr_grasp.local.json`）
+### 4.3 二维码标定（`config/qr_grasp.example.json` / `config/qr_grasp.local.json`）
 
-`config/qr_grasp.example.json` 仅为模板（标定为空、运动未启用），不能直接用于识别/抓取。现场步骤：
+`config/qr_grasp.example.json` 已同步出厂标定：`robot_pose_frame=flange`、`T_flange_camera`、`T_flange_tcp`、`CAN_A` 的 `T_marker_tcp` / `approach_distance_m`，且 `motion.enabled=true`，客户启动服务即可直接测试识别与抓取（`--qr-config` 默认指向该文件）。注意：
 
-1. 复制模板为本地配置：
+1. 这套标定与出厂设备的相机安装位姿、法兰到夹爪中心距离、二维码打印尺寸绑定，客户硬件与之不一致时必须重新标定；
+2. 首次上机建议先把 `grasp_runtime.stop_short_m` 设为约 `0.30`，确认夹爪正对罐子后再改回 `0.0`；
+3. `CAN_B` 仍未标定（`calibrated=false`、`T_marker_tcp=null`），只有 `CAN_A` 可抓。
+
+需要重新标定时，推荐直接运行向导（全程只读位姿，不自动运动，需要客户手动量尺寸并拨杆摆姿态）：
+
+```powershell
+python scripts\qr_calibrate.py --config config\qr_grasp.local.json --payload CAN_A
+```
+
+向导依次采集：码区边长（卡尺）→ 法兰到夹爪距离（直尺）→ 手眼标定（6~9 个姿态，自动校验一致性）→ 抓取示教（夹爪对准罐心）→ 是否开启 `motion.enabled`，并自动完成抓取位姿校验。原有分步命令仍保留，需要手工操作时按 `docs/qr_grasp.md` 复制模板后逐步执行：
 
 ```powershell
 Copy-Item config/qr_grasp.example.json config/qr_grasp.local.json
 ```
 
-2. 按 `docs/qr_grasp.md` 完成：二维码打印与实测尺寸、`T_flange_camera` 手眼标定、`T_flange_tcp` / `T_sdk_tcp`、`calibration_version`、罐型尺寸 `marker_size_m`、两罐型 `CAN_A` / `CAN_B` 配置。
+然后完成二维码打印与实测尺寸、`T_flange_camera` 手眼标定、`T_flange_tcp` / `T_sdk_tcp`、`calibration_version`、罐型尺寸 `marker_size_m`、两罐型 `CAN_A` / `CAN_B` 配置。`config/qr_grasp.local.json` 在 `.gitignore` 中（本地实测文件默认不提交）。
 3. 抓取几何与速度不在 JSON 中，而在 `scripts/grasp_preview_app.py` 顶部常量，现场已验证值出厂即固化；仅在重新验证后修改。
 4. 必须保证服务进程对 `dataset/qr_observations/` 目录可写，用于保存识别缓存和 IK 种子缓存。若现场移动过罐子/改变了工位，需删除旧的 `qr_tag_cache.json` 或重新示教识别，避免旧缓存误导。
 
@@ -478,6 +510,15 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 
 `directions` 固定 6 个，取值 `increase/hold/decrease`（对应 J1~J6）；收到非 `hold` 后服务端以 20 Hz 流式下发，全部 `hold` 即停止。speed=10 时约 2°/s、speed=30 时约 6°/s。响应发布到 `up/manual/joint/jog/response`。
 
+点动链路的可靠性约定（V1.2 补丁）：
+
+1. **看门狗**：服务端记录最后一条点动指令时间，超过 `mode.manual_jog_timeout_s`（默认 1.5 s）没有新指令即自动停流并把状态置回 `idle`，避免丢包/断线后机械臂一直走；
+2. **幂等**：与上一条完全相同的 `directions` + `speed_percent` 只刷新看门狗，响应里带 `"duplicate": true`，不会重启点动线程、也不会重复发布 `up/status`；
+3. **不阻塞回调**：`hold` 只置停止标志，不再在 MQTT 回调线程里 join 点动线程，急停/状态查询不会被慢速 `movej_canfd` 卡住；
+4. **失败可见**：`movej_canfd` 被 SDK 拒绝或看门狗超时会写入 `last_error`/`last_stop_reason`（`jog_timeout`、`motion_failed`），状态回到 `idle`。
+
+前端配合建议：拨杆只在状态变化时发送（间隔 ≥200 ms 即可维持看门狗）；重连/重订阅成功后先补发一次全 `hold`。
+
 ---
 
 ## 8 状态、报警与安全机制
@@ -499,7 +540,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 
 1. 模式约束：识别/抓取任务仅 `auto` 模式接受；手动关节/点动仅 `manual` 模式接受。
 2. 急停：`control/request` 的 `emergency_stop` 在任意模式立即生效，停止点动、绝对关节运动、采样罐、夹爪、机械臂运动。急停后手动运动一律拒绝，需先 `reset`。
-3. 手动模式速度上限默认 30%；手动目标关节数必须为 6；点动方向必须为 `increase/hold/decrease`，全 `hold` 立即停止。绝对关节运动与点动互相接管（见 7.5.2），任一时刻只有一种手动运动在执行。
+3. 手动模式速度上限默认 30%；手动目标关节数必须为 6；点动方向必须为 `increase/hold/decrease`，全 `hold` 立即停止，超过 `manual_jog_timeout_s` 未收到新指令也会被看门狗停机。绝对关节运动与点动互相接管（见 7.5.2），任一时刻只有一种手动运动在执行。
 4. 抓取管线的硬限位：J2 预检 ≥99.5° 拒绝、执行中 J2 >100° 停止；入口直线每步 10 mm、位置误差 >6 mm 或 J2 超限即停止。
 5. 抓取失败或取消时服务会调用机械臂停止运动（`stop_motion`）；若停止失败进入 `fault`，需检查设备后重新 `initialize`。
 6. 任务被 `stop` / `cancel` / 急停中止后，不续接旧轨迹；后续需 `reset` 再提交新的唯一 `task_id` 任务。
@@ -534,6 +575,7 @@ python examples/mqtt_frontend_demo.py --task grasp --target-id CAN_A
 | 抓取成功但 `gripper_result=not_closed` | CAN 夹爪未连接或适配器异常 | 检查 `CONTROL_CAN_CONFIG.enabled`、USBCANFD-200U 连接和 zlgcan 驱动、CAN 总线供电 |
 | `sample_can` 返回 `device_not_connected` | 采样罐执行机构未就绪（依赖机械臂工具端供电） | 确认机械臂连接；核对 `SAMPLE_CAN_CONFIG` |
 | 手动运动/点动被拒绝 | 非手动模式、急停/故障、速度超限、关节数不对、`reset_required` | 按错误码提示处理；`hold` 全部回中停止点动；故障态需重新 `initialize` |
+| 点动自己停了、状态回到 `idle` | 超过 `mode.manual_jog_timeout_s` 没有收到新的点动指令（看门狗触发），或 `movej_canfd` 被控制器拒绝（`motion_failed`） | 检查前端是否按 ≥200 ms 持续刷新拨杆状态、MQTT 是否掉线；SDK 拒绝时看服务端日志的返回码 |
 | 手动关节返回 `target_file_missing` / `target_file_invalid` | 参数文件不存在、JSON 语法错误或 `target_joints_deg` 不是 6 元数组 | 检查 `config/system.json` 的 `manual_joint` 段，或请求里显式带 `joints` |
 | 手动关节返回 `motion_preempted` / `motion_timeout` | 运动被新指令或点动接管，或 `timeout_ms` 内未到位后被停机 | 抢占属正常行为；超时需检查目标角是否超出关节限位、机械臂是否被遮挡、`speed_percent` 是否过低 |
 | 提示 `unknown_target_id` | `target_id` 不在 `qr_grasp.local.json` 的 `cans` 中 | 使用 `CAN_A` / `CAN_B` 等已配置码内容 |
@@ -636,12 +678,16 @@ python examples/mqtt_frontend_demo.py --task manual_joint --joints 0 -20 90 0 50
 | `config/system.json` | 新增：唯一参数文件，合并原 `config/config.py` 全部常量并新增 `health`、`manual_joint` 段 |
 | `config/config.py` | 改为加载器：读取 `system.json`、展开相对路径、导出同名常量 |
 | `config/manual_joint_targets.json` | 删除，内容并入 `system.json` 的 `manual_joint` 段（仍为每次请求热读取） |
+| `config/qr_grasp.example.json` | 写入与 `local` 相同的出厂标定参数，并开启 `motion.enabled`，客户默认可直接测试抓取 |
 | `communication/health.py` | 新增：按 `required_devices` 评估整体健康度 |
 | `communication/hardware_runtime.py` | `initialize` 的 `accepted` 改按必需设备清单判定；`status` 增加 `health` 并据此推导 `system_state`；手动目标角改读 `system.json` |
 | `communication/qr_runtime.py` | `initialize` 改按必需设备清单判定，失败时返回 `required device unavailable: ...` |
 | `communication/mock_runtime.py` | 同步目标角读取方式（`system.json` + `manual_joint` 段） |
 | `examples/mqtt_frontend_demo.py` | `--joints` 省略时走 `system.json` 的 `manual_joint` 段 |
-| `tests/test_config_health.py` | 新增：参数文件加载、路径展开、必需设备清单与状态推导用例（全套 48 项通过） |
+| `tests/test_config_health.py` | 新增：参数文件加载、路径展开、必需设备清单与状态推导用例（全套 54 项通过） |
+| `communication/jog_controller.py` | `hold` 不再 join、20 Hz 流式不变、新增 `manual_jog_timeout_s` 失联看门狗与 `jog_timeout`/`motion_failed` 回调 |
+| `tests/test_hardware_jog.py` | 新增看门狗、`hold` 不阻塞、幂等重复指令用例 |
+| `scripts/qr_calibrate.py` | 新增：二维码标定向导（码区边长 / TCP 距离 / 手眼采集 / 抓取示教 / 开启抓取） |
 | `README.md`、`docs/qr_grasp.md` | 同步单参数文件与健康判定说明 |
 
 ### V1.2 现场自检命令

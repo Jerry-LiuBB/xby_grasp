@@ -210,5 +210,79 @@ class HardwareJogTests(unittest.TestCase):
         self.assertEqual(runtime.sample_can("none")["code"], "emergency_stop")
 
 
+class SlowJogRobot(FakeRobot):
+    """movej_fd 慢调用，验证 hold 不再阻塞调用线程。"""
+
+    def __init__(self, delay=0.3):
+        super().__init__()
+        self.delay = delay
+
+    def movej_fd(self, target, follow=False, expand=0, trajectory_mode=0, radio=0):
+        self.moves.append((list(target), None))
+        time.sleep(self.delay)
+        self.joints = [float(value) for value in target]
+        return True
+
+
+class JogWatchdogTests(unittest.TestCase):
+    def test_watchdog_stops_when_commands_stop(self):
+        from communication.jog_controller import ManualJogController
+
+        stopped = []
+        config = dict(MODE_CONFIG, manual_jog_timeout_s=0.3)
+        controller = ManualJogController(FakeRobot(), config, on_stop=stopped.append)
+        controller.update(["increase", "hold", "hold", "hold", "hold", "hold"], 10)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and controller.running:
+            time.sleep(0.02)
+        self.assertFalse(controller.running)
+        self.assertEqual(controller.last_stop_reason, "jog_timeout")
+        self.assertEqual(stopped, ["jog_timeout"])
+
+    def test_hold_does_not_block_the_caller(self):
+        from communication.jog_controller import ManualJogController
+
+        robot = SlowJogRobot(delay=0.4)
+        controller = ManualJogController(robot, dict(MODE_CONFIG, manual_jog_timeout_s=5.0))
+        controller.update(["increase", "hold", "hold", "hold", "hold", "hold"], 10)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not robot.moves:
+            time.sleep(0.01)
+        self.assertTrue(robot.moves)
+        started = time.monotonic()
+        controller.update(["hold"] * 6, 10)
+        self.assertLess(time.monotonic() - started, 0.2)
+        controller.stop(wait_s=1.0)
+
+    def test_timeout_resets_runtime_state(self):
+        robot = FakeRobot()
+        runtime = HardwareRecognitionRuntime(
+            robot=robot, mode_config=dict(MODE_CONFIG, manual_jog_timeout_s=0.3)
+        )
+        runtime._robot_connected = True
+        runtime.system_state = "idle"
+        runtime.operation_mode = "manual"
+        response = runtime.manual_jog(
+            ["increase", "hold", "hold", "hold", "hold", "hold"], speed=10
+        )
+        self.assertTrue(response["accepted"])
+        time.sleep(0.9)
+        self.assertFalse(runtime._jog.running)
+        self.assertEqual(runtime.system_state, "idle")
+        runtime.shutdown()
+
+    def test_duplicate_jog_is_reported_without_restarting(self):
+        runtime, _ = runtime_with_fake_robot()
+        first = runtime.manual_jog(["increase", "hold", "hold", "hold", "hold", "hold"], speed=10)
+        second = runtime.manual_jog(["increase", "hold", "hold", "hold", "hold", "hold"], speed=10)
+        self.assertFalse(first.get("duplicate"))
+        self.assertTrue(second.get("duplicate"))
+        hold = runtime.manual_jog(["hold"] * 6, speed=10)
+        hold_again = runtime.manual_jog(["hold"] * 6, speed=10)
+        self.assertFalse(hold.get("duplicate"))
+        self.assertTrue(hold_again.get("duplicate"))
+        runtime.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

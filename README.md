@@ -4,7 +4,7 @@
 
 MQTT 后端服务交付以 [交付文档_MQTT后端服务_v1.2.md](docs/交付文档_MQTT后端服务_v1.2.md) 为准，本文档与其冲突之处以交付文档为准。
 
-二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。仓库中的 `config/qr_grasp.example.json` 是没有实测标定的模板，现场必须先生成 `config/qr_grasp.local.json` 并完成手眼标定后，才能正常识别和抓取。
+二维码快速开始：打印 [30×30 mm 标签](assets/qr/print.html)，运行 `python main.py` 打开识别预览。S 保存观测，Q 退出。仓库中的 `config/qr_grasp.example.json` 已写入出厂标定与抓取参数（`motion.enabled=true`），`--qr-config` 默认就指向它，启动服务即可测试识别/抓取；若要改用现场自己的标定，运行 `python scripts/qr_calibrate.py` 按向导重新标定（详见 [docs/qr_grasp.md](docs/qr_grasp.md) 3.1）。
 
 MQTT 二维码识别/抓取使用与 [scripts/grasp_preview_app.py](scripts/grasp_preview_app.py) 相同的操作员验证管线：多帧识别取中值后，按操作员给定固定几何（罐心在二维码 X 轴 -50 mm、法兰距罐心 172 mm，夹爪沿二维码 Z 轴逼近）计算抓取位姿；逆解采用多 seed 选择，关节小步走到悬停后以 10 mm 直线进入；预检 J2 ≤ 99.5°，执行过程 J2 不超过 100°。标定、示教和验证步骤见 [二维码抓取使用说明](docs/qr_grasp.md)。该路径使用 `pip install -r requirements-qr.txt`，不依赖 Detectron2 或模型训练；原模型识别和训练仍可通过 `--vision model` 使用。
 
@@ -323,7 +323,7 @@ python scripts/run_mqtt_service.py ^
   --host 127.0.0.1 --port 1883 --module-id trm-001
 ```
 
-`--runtime` 默认为 `mock`，`--qr-config` 默认指向没有标定的示例文件；不加参数直接运行不会连接真实设备，也无法直接抓取。
+`--runtime` 默认为 `mock`，`--qr-config` 默认指向 `config/qr_grasp.example.json`（已含出厂标定、`motion.enabled=true`）；不加参数不会连接真实设备。
 
 无硬件联调与内部测试台（`mqtt_test_app.py` 仅用于内部联调，不是客户生产入口）：
 
@@ -590,7 +590,7 @@ lora_grasp/
 ├── config/
 │   ├── system.json            # 唯一参数文件：设备、MQTT、模式、健康判定、算法等
 │   ├── config.py              # 加载 system.json 并导出为模块常量
-│   ├── qr_grasp.example.json  # 二维码标定配置模板
+│   ├── qr_grasp.example.json  # 二维码配置（出厂标定，默认可直接使用）
 │   └── qr_grasp.local.json    # 现场标定配置（本地生成，不提交 Git）
 ├── communication/
 │   ├── mqtt_service.py        # MQTT 后端服务主流程

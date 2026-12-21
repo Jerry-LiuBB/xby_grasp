@@ -130,7 +130,7 @@ class MqttTestHarness:
             if vision == "qr":
                 # QRPreviewRuntime 与 run_mqtt_service --vision qr 使用同一
                 # grasp_preview_app 管线（本地标定配置 + 调优参数）。
-                # 默认 qr_grasp.example.json 没有真实标定，识别必然失败。
+                # 优先使用本地标定文件；未提供时回落到 example（已含出厂标定）。
                 from communication.qr_runtime import QRPreviewRuntime
 
                 qr_path = qr_config_path or os.path.join(ROOT, "config", "qr_grasp.local.json")

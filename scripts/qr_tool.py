@@ -180,9 +180,8 @@ def preview(args):
         cv2.destroyAllWindows()
 
 
-def handeye(args):
-    config = load_config(args.config)
-    observations = [read_json(path) for path in args.observations]
+def compute_handeye(config, observations, output_path):
+    """Solve T_flange_camera from saved observations and write the config."""
     if len(observations) < 6:
         raise ValueError("Capture at least six stationary observations from varied arm rotations")
     flange_tcp = transform(config.get("T_flange_tcp"), "T_flange_tcp")
@@ -225,7 +224,14 @@ def handeye(args):
         can["calibrated"] = False
         can["T_marker_tcp"] = None
         can["T_center_tcp"] = None
-    save_config(args.output_config, config)
+    save_config(output_path, config)
+    return candidate, max_distance, max_angle
+
+
+def handeye(args):
+    config = load_config(args.config)
+    observations = [read_json(path) for path in args.observations]
+    candidate, max_distance, max_angle = compute_handeye(config, observations, args.output_config)
     print("T_flange_camera:", candidate.tolist())
     print("Max sample discrepancy:", max_distance, "m", max_angle, "deg")
 

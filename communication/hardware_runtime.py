@@ -94,6 +94,7 @@ class HardwareRecognitionRuntime:
         self._manual_move: Optional[Dict[str, Any]] = None
         self._manual_move_thread: Optional[threading.Thread] = None
         self._jog: Optional[Any] = None
+        self._last_jog_signature: Optional[Any] = None
         self._sample_can: Optional[Any] = None
         self._sample_can_connected = False
 
@@ -508,6 +509,7 @@ class HardwareRecognitionRuntime:
     def _stop_manual_motion(self) -> None:
         """停止点动与正在执行的绝对运动；绝对运动记为被接管。"""
         self.stop_manual_jog()
+        self._last_jog_signature = None
         with self._lock:
             pending, self._manual_move = self._manual_move, None
             thread, self._manual_move_thread = self._manual_move_thread, None
@@ -560,7 +562,24 @@ class HardwareRecognitionRuntime:
             if self._jog is None:
                 from .jog_controller import ManualJogController
 
-                self._jog = ManualJogController(self._robot, self.mode_config)
+                self._jog = ManualJogController(
+                    self._robot, self.mode_config, on_stop=self._on_jog_stopped
+                )
+            signature = (tuple(command["directions"]), int(command["speed_percent"]))
+            active = any(direction != "hold" for direction in command["directions"])
+            if signature == self._last_jog_signature and (not active or self._jog.running):
+                # 前端以 10~20 Hz 重发同一拨杆状态：只刷新看门狗，不重复做重活。
+                self._jog.touch()
+                return {
+                    "accepted": True,
+                    "code": "ok",
+                    "duplicate": True,
+                    "mode": self.operation_mode,
+                    "directions": command["directions"],
+                    "speed_percent": command["speed_percent"],
+                    "current_joints": list(self.current_joints),
+                }
+            self._last_jog_signature = signature
             self._jog.update(command["directions"], command["speed_percent"])
         except Exception as exc:
             self.system_state = "idle"
@@ -638,8 +657,16 @@ class HardwareRecognitionRuntime:
     def stop_manual_jog(self) -> None:
         if self._jog is not None:
             self._jog.stop()
+        self._last_jog_signature = None
         if self.system_state == "manual_jogging":
             self.system_state = "idle"
+
+    def _on_jog_stopped(self, reason: str) -> None:
+        """点动线程因看门狗/异常自行停止时同步状态，避免界面停在 jogging。"""
+        with self._lock:
+            self._last_jog_signature = None
+            if self.system_state == "manual_jogging":
+                self.system_state = "idle"
 
     def _stop_gripper_motion(self) -> None:
         if self._gripper_connected and self._gripper is not None:
