@@ -44,7 +44,7 @@ def camera_marker_in_base(config, robot_pose, camera_marker):
     return robot @ transform(config.get("T_flange_camera"), "T_flange_camera") @ transform(camera_marker, "T_camera_marker")
 
 
-def _sdk_tcp_transform(config):
+def sdk_tcp_transform(config):
     """Tool frame currently active in the controller.
 
     The RealMan SDK reports the active tool pose.  The factory ``Arm_Tip``
@@ -52,10 +52,15 @@ def _sdk_tcp_transform(config):
     tool was already the gripper TCP, so default to ``T_flange_tcp`` when the
     field is absent.
     """
-    value = config.get("T_sdk_tcp")
-    if value is None:
-        value = config.get("T_flange_tcp")
-    return transform(value, "T_sdk_tcp")
+    field = "T_sdk_tcp"
+    if config.get(field) is None:
+        field = "T_flange_tcp"
+        if config.get(field) is None:
+            raise ValueError("T_sdk_tcp 未配置，旧配置的备用字段 T_flange_tcp 也为空")
+    try:
+        return transform(config[field], field)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} 应为 4 行 4 列的有限数值刚体变换矩阵（平移单位为米）") from exc
 
 
 def read_robot_pose(robot, config):
@@ -63,7 +68,7 @@ def read_robot_pose(robot, config):
     pose = robot.get_current_pose()
     if pose is None:
         raise ValueError("robot_pose_unavailable")
-    flange = pose_to_transform(pose) @ inverse(_sdk_tcp_transform(config))
+    flange = pose_to_transform(pose) @ inverse(sdk_tcp_transform(config))
     if config["robot_pose_frame"] == "flange":
         return transform_to_pose(flange)
     return transform_to_pose(flange @ transform(config.get("T_flange_tcp"), "T_flange_tcp"))
@@ -73,12 +78,12 @@ def sdk_pose_from_tcp(config, tcp_pose):
     """Convert a planned gripper-TCP pose to the controller's active tool pose."""
     target = pose_to_transform(tcp_pose)
     target = target @ inverse(transform(config.get("T_flange_tcp"), "T_flange_tcp"))
-    return transform_to_pose(target @ _sdk_tcp_transform(config))
+    return transform_to_pose(target @ sdk_tcp_transform(config))
 
 
 def tcp_pose_from_sdk(config, sdk_pose):
     """Convert the controller's active tool pose to the gripper-TCP pose."""
-    target = pose_to_transform(sdk_pose) @ inverse(_sdk_tcp_transform(config))
+    target = pose_to_transform(sdk_pose) @ inverse(sdk_tcp_transform(config))
     return transform_to_pose(target @ transform(config.get("T_flange_tcp"), "T_flange_tcp"))
 
 

@@ -12,7 +12,7 @@ import numpy as np
 from communication.hardware_runtime import HardwareRecognitionRuntime
 from communication.health import evaluate_health
 from utils.qr_grasp import (DEFAULT_QR_CONFIG, camera_marker_in_base, load_config, plan_grasp,
-                            read_robot_pose, sdk_pose_from_tcp, validate_motion_config)
+                            read_robot_pose, sdk_pose_from_tcp, sdk_tcp_transform, validate_motion_config)
 from utils.rigid_transform import inverse, pose_difference, pose_to_transform
 from vision.qr_pose import QRPoseDetector
 
@@ -539,6 +539,11 @@ class QRPreviewRuntime(QRRecognitionRuntime):
                     raise ValueError(f"unknown_target_id: {requested_target}")
                 ag.TARGET_ID = requested_target
             do_grasp = bool(do_grasp and request.get("task_type") != "recognize")
+            try:
+                sdk_tcp_transform(self.qr_config)
+            except ValueError as exc:
+                return self._task_failed(task_id, task_type, started, "invalid_tool_frame",
+                                         f"{os.path.abspath(self.qr_config_path)} — {exc}")
             self.current_task_id = task_id
             self.system_state = "running"
             # grasp_preview_app.annotate() projects onto the snapshot frame using
