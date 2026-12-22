@@ -38,7 +38,7 @@ CONFIG_PATH = os.path.join(ROOT, "config", "qr_grasp.local.json")
 
 # ---- 2026-12-14 操作员给定几何 ----
 CAN_FROM_TAG_M = -0.05      # 罐心 = 码位置沿码自身 X 轴 -50mm
-GRASP_FROM_CAN_M = 0.172    # 抓取时法兰到罐心距离。实操校准序列：
+GRASP_FROM_CAN_M = 0.182    # 抓取时法兰到罐心距离。实操校准序列：
                             # 190 深12 → 202 浅20 → 180 浅8 → 172（最新）
 CLOSE_CORRECTION_M = -0.010  # 沿闭合轴修正：实操反馈夹爪中心在罐心右侧 10mm，
                              # 计算罐心沿闭合轴左移 10mm（"右"= 闭合轴正方向）
