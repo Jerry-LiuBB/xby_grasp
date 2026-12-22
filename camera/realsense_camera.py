@@ -1,3 +1,5 @@
+import time
+
 import cv2
 import numpy as np
 import pyrealsense2 as rs
@@ -18,47 +20,76 @@ class RealSenseCamera:
         self.temporal_filter = None
         self.hole_filling_filter = None
         self._initialized = False
+        self._started = False
         self.color_size = color_size or (CAMERA_CONFIG["width"], CAMERA_CONFIG["height"])
 
-    def init(self):
-        self.config.enable_stream(
+    def _build_pipeline_config(self):
+        config = rs.config()
+        config.enable_stream(
             rs.stream.depth,
             CAMERA_CONFIG["width"],
             CAMERA_CONFIG["height"],
             rs.format.z16,
             CAMERA_CONFIG.get("depth_fps", CAMERA_CONFIG["fps"]),
         )
-        self.config.enable_stream(
+        config.enable_stream(
             rs.stream.color,
             self.color_size[0],
             self.color_size[1],
             rs.format.bgr8,
             CAMERA_CONFIG.get("color_fps", CAMERA_CONFIG["fps"]),
         )
+        return config
 
-        profile = self.pipeline.start(self.config)
-        self._initialized = True
-        depth_sensor = profile.get_device().first_depth_sensor()
-        self.depth_scale = float(depth_sensor.get_depth_scale())
-        print(f"RealSense depth scale: {self.depth_scale} m/unit")
-        self._configure_visual_preset(depth_sensor)
-        self._set_sensor_option(depth_sensor, rs.option.min_distance, CAMERA_CONFIG["min_distance"])
-        self._set_sensor_option(depth_sensor, rs.option.max_distance, CAMERA_CONFIG["max_distance"])
-        self._configure_depth_filters()
+    def init(self):
+        if getattr(self, "_initialized", False) or getattr(self, "_started", False):
+            self.stop()
+        last_error = None
+        for attempt in range(1, 5):
+            try:
+                self.config = self._build_pipeline_config()
+                profile = self.pipeline.start(self.config)
+                self._started = True
+                depth_sensor = profile.get_device().first_depth_sensor()
+                self.depth_scale = float(depth_sensor.get_depth_scale())
+                print(f"RealSense depth scale: {self.depth_scale} m/unit")
+                self._configure_visual_preset(depth_sensor)
+                self._set_sensor_option(depth_sensor, rs.option.min_distance, CAMERA_CONFIG["min_distance"])
+                self._set_sensor_option(depth_sensor, rs.option.max_distance, CAMERA_CONFIG["max_distance"])
+                self._configure_depth_filters()
 
-        self.colorizer.set_option(rs.option.color_scheme, CAMERA_CONFIG["colorizer_scheme"])
+                self.colorizer.set_option(rs.option.color_scheme, CAMERA_CONFIG["colorizer_scheme"])
 
-        color_profile = rs.video_stream_profile(profile.get_stream(rs.stream.color))
-        self.color_intrinsics = color_profile.get_intrinsics()
-        # get_frames() aligns depth into the color image; deprojection must use
-        # the corresponding color intrinsics, not the original depth sensor.
-        self.intrinsics = self.color_intrinsics
+                color_profile = rs.video_stream_profile(profile.get_stream(rs.stream.color))
+                self.color_intrinsics = color_profile.get_intrinsics()
+                # get_frames() aligns depth into the color image; deprojection must use
+                # the corresponding color intrinsics, not the original depth sensor.
+                self.intrinsics = self.color_intrinsics
 
-        for _ in range(5):
-            self.pipeline.wait_for_frames()
+                for _ in range(5):
+                    self.pipeline.wait_for_frames()
 
-        self._initialized = True
-        return True
+                self._initialized = True
+                if attempt > 1:
+                    print(f"RealSense camera started after {attempt} attempt(s)")
+                return True
+            except Exception as exc:
+                last_error = exc
+                try:
+                    self.stop()
+                except Exception:
+                    pass
+                if attempt < 4:
+                    print(f"RealSense camera start attempt {attempt} failed: {exc}; retrying...")
+                    try:
+                        self.pipeline = rs.pipeline()
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+        raise RuntimeError(
+            f"RealSense camera start failed after 4 attempts: {last_error}; "
+            "check USB3 connection / camera not occupied by another process"
+        )
 
     @staticmethod
     def _normalize_preset_name(value):
@@ -202,9 +233,17 @@ class RealSenseCamera:
         return self.depth_scale
 
     def stop(self):
-        if self._initialized:
-            self.pipeline.stop()
-            self._initialized = False
+        was_started = bool(getattr(self, "_started", False) or getattr(self, "_initialized", False))
+        self._initialized = False
+        self._started = False
+        if was_started:
+            try:
+                self.pipeline.stop()
+            except Exception as exc:
+                print(f"RealSense stop warning: {exc}")
 
     def __del__(self):
-        self.stop()
+        try:
+            self.stop()
+        except Exception:
+            pass

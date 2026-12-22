@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -249,12 +250,19 @@ class MqttTestHarness:
 
     def stop(self) -> None:
         self._stop.set()
-        if self.service is not None and self.broker_host:
+        if self.service is not None:
+            try:
+                self.service.stop()
+            except Exception:
+                pass
             try:
                 self.service.client.loop_stop()
                 self.service.client.disconnect()
             except Exception:
                 pass
+        for thread in self._threads:
+            if thread.is_alive():
+                thread.join(timeout=1.0)
         if self._frontend is not None:
             try:
                 self._frontend.loop_stop()
@@ -262,6 +270,12 @@ class MqttTestHarness:
             except Exception:
                 pass
             self._frontend = None
+        if self.runtime is not None and hasattr(self.runtime, "shutdown"):
+            try:
+                with self._preview_lock:
+                    self.runtime.shutdown()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # up path
@@ -494,7 +508,8 @@ button.primary{background:transparent;border-color:#2a6db5;color:#9ecbff}
 button.primary:hover{background:#16283a}
 button.danger{background:transparent;border-color:#a33;color:#ff9c9c}
 button.hold:active{background:#1c4a77}
-button:disabled{opacity:.4;cursor:not-allowed}
+button:disabled,input:disabled,select:disabled{opacity:.4;cursor:not-allowed}
+#manual-section.manual-off{opacity:.72}
 button.sending{background:#5b4a1e!important;border-color:var(--warn)!important;opacity:.75}
 button.ok{background:#1e4636!important;border-color:var(--ok)!important}
 button.err{background:#5b2323!important;border-color:var(--err)!important}
@@ -565,7 +580,7 @@ table.kv td{padding:1px 6px}
     </div>
   </section>
 
-  <section>
+  <section id="manual-section">
     <h2>手动控制（手动模式）</h2>
     <div class="row">
       <label>速度 <span id="speed-val">10</span>%</label>
@@ -582,6 +597,12 @@ table.kv td{padding:1px 6px}
     <div class="row">
       <button id="btn-movej" class="primary">movej 移动</button>
       <label><input type="checkbox" id="movej-block" checked>阻塞</label>
+    </div>
+    <h2 style="margin-top:12px">夹爪</h2>
+    <div class="row">
+      <button id="btn-gripper-open">张开夹爪</button>
+      <button id="btn-gripper-close">闭合夹爪</button>
+      <span id="gripper-state" class="hint"></span>
     </div>
     <h2 style="margin-top:12px">采样罐 sample_can</h2>
     <div class="row" id="sample-actions"></div>
@@ -687,6 +708,7 @@ function topicLabel(topic){
   if(topic.endsWith('/up/mode/response'))return '模式切换';
   if(topic.endsWith('/up/manual/joint/jog/response'))return '点动控制';
   if(topic.endsWith('/up/manual/joint/response'))return '关节目标';
+  if(topic.endsWith('/up/manual/gripper/response'))return '夹爪控制';
   if(topic.endsWith('/up/sample_can/response'))return '采样罐';
   if(topic.endsWith('/up/task/result'))return '任务';
   if(topic.endsWith('/up/event'))return '事件';
@@ -698,6 +720,7 @@ function responseDetail(p){
   const parts=[];
   if(p.code&&p.code!=='ok')parts.push(p.code);
   if(p.robot_result)parts.push(p.robot_result);
+  if(p.gripper_result)parts.push(p.gripper_result);
   if(p.status&&p.status!=='completed')parts.push(p.status);
   if(p.failure_reason)parts.push(p.failure_reason);
   if(p.failure_reason===null&&p.status==='completed')parts.push('completed');
@@ -718,18 +741,48 @@ async function publish(topic,payload,btn){
 }
 
 /* ---------- status ---------- */
+function updateManualControls(){
+  const manual=(mode==='manual');
+  const sec=$('manual-section');
+  if(sec){
+    sec.classList.toggle('manual-off',!manual);
+    sec.querySelectorAll('button,input,select').forEach(el=>{el.disabled=!manual;});
+  }
+  $('mode-hint').textContent=manual
+    ?'手动：拨杆/关节目标/夹爪可用'
+    :'自动：仅任务可用，手动控制已禁用';
+}
+function requireManual(btn){
+  if(mode==='manual')return true;
+  $('mode-hint').textContent='⚠ 需先切换到手动模式';
+  flash(btn,'err',1200);
+  return false;
+}
 function applyStatus(p){
+  p=(p&&typeof p==='object')?p:{};
   if(p.system_state){state=p.system_state;$('state').textContent=state;}
-  if(p.operation_mode){mode=p.operation_mode;$('mode').textContent=mode;
+  if(p.operation_mode){
+    mode=p.operation_mode;$('mode').textContent=mode;
     $('btn-auto').classList.toggle('active',mode==='auto');
     $('btn-manual').classList.toggle('active',mode==='manual');
-    $('mode-hint').textContent=mode==='manual'?'手动：拨杆/关节目标可用':'自动：仅任务可用';}
-  if(p.current_joints){joints=p.current_joints;renderJointTargets();}
+  }
+  if(Array.isArray(p.current_joints)){
+    joints=p.current_joints.map(v=>{const n=Number(v);return Number.isFinite(n)?n:0;});
+    renderJointTargets();
+  }
   if(p.devices&&p.devices.light){
     const on=!!p.devices.light.on;
     $('btn-light-on').classList.toggle('active',on);
     $('btn-light-off').classList.toggle('active',!on);
     $('light-state').textContent=on?'灯:开':'灯:关';}
+  if(p.devices&&p.devices.gripper){
+    const g=p.devices.gripper||{};
+    const text=(g.online?'夹爪在线':'夹爪离线')
+      +(g.last_action?' · '+g.last_action:'')
+      +(g.fault?' · fault':'');
+    if($('gripper-state'))$('gripper-state').textContent=text;
+  }
+  updateManualControls();
 }
 /* ---------- SSE ---------- */
 function connect(){
@@ -838,16 +891,20 @@ $('speed').oninput=e=>$('speed-val').textContent=e.target.value;
 /* ---------- joint targets ---------- */
 function renderJointTargets(){
   const box=$('joint-targets');
+  const vals=Array.isArray(joints)?joints:[];
+  const valueAt=i=>{const n=Number(vals[i]);return Number.isFinite(n)?n:0;};
   if(box.children.length===0){
     for(let i=0;i<6;i++){const inp=document.createElement('input');
-      inp.type='number';inp.step='0.5';inp.id='jt'+i;inp.value=joints[i].toFixed(1);
+      inp.type='number';inp.step='0.5';inp.id='jt'+i;inp.value=valueAt(i).toFixed(1);
       box.appendChild(inp);}
   } else {
-    for(let i=0;i<6;i++)$('jt'+i).value=joints[i].toFixed(1);
+    for(let i=0;i<6;i++)$('jt'+i).value=valueAt(i).toFixed(1);
   }
 }
 renderJointTargets();
+updateManualControls();
 $('btn-movej').onclick=e=>{
+  if(!requireManual(e.currentTarget))return;
   const js=Array.from({length:6},(_,i)=>parseFloat($('jt'+i).value)||0);
   publish(topics.manual_joint_request,{command_id:'cmd-joint-'+newId().slice(0,8),
     joints:js,joint_unit:'deg',speed_percent:parseInt($('speed').value),
@@ -859,13 +916,33 @@ const ACTIONS=[['motor1_extend','电机1伸出 1s'],['motor2_extend','电机2伸
   ['motor1_retract','电机1缩回 2.5s'],['motor2_retract','电机2缩回 3s']];
 const boxA=$('sample-actions');
 ACTIONS.forEach(([a,label])=>{const b=document.createElement('button');b.textContent=label;
-  b.onclick=ev=>publish(topics.sample_can_request,{command_id:'cmd-sample-'+newId().slice(0,8),
-    action:a,timeout_ms:15000},ev.currentTarget);
+  b.onclick=ev=>{
+    if(!requireManual(ev.currentTarget))return;
+    publish(topics.sample_can_request,{command_id:'cmd-sample-'+newId().slice(0,8),
+      action:a,timeout_ms:15000},ev.currentTarget);
+  };
   boxA.appendChild(b);});
 
+/* ---------- gripper ---------- */
+$('btn-gripper-open').onclick=e=>{
+  if(!requireManual(e.currentTarget))return;
+  publish(topics.manual_gripper_request,{action:'open'},e.currentTarget);
+};
+$('btn-gripper-close').onclick=e=>{
+  if(!requireManual(e.currentTarget))return;
+  publish(topics.manual_gripper_request,{action:'close'},e.currentTarget);
+};
+
 /* ---------- light ---------- */
-$('btn-light-on').onclick=e=>publish(topics.light_control,{on:true},e.currentTarget);
-$('btn-light-off').onclick=e=>publish(topics.light_control,{on:false},e.currentTarget);
+$('btn-light-on').onclick=e=>{
+  if(!requireManual(e.currentTarget))return;
+  publish(topics.light_control,{on:true},e.currentTarget);
+};
+$('btn-light-off').onclick=e=>{
+  if(!requireManual(e.currentTarget))return;
+  publish(topics.light_control,{on:false},e.currentTarget);
+};
+updateManualControls();
 
 /* ---------- raw publish ---------- */
 const PRESETS={
@@ -1015,6 +1092,7 @@ class Handler(BaseHTTPRequestHandler):
                     "mode_set_request": topics.mode_set_request,
                     "manual_joint_request": topics.manual_joint_request,
                     "manual_jog_request": topics.manual_jog_request,
+                    "manual_gripper_request": topics.manual_gripper_request,
                     "sample_can_request": topics.sample_can_request,
                     "grasp_request": topics.grasp_request,
                     "light_control": topics.light_control,
@@ -1152,6 +1230,17 @@ def main() -> None:
     if args.http_host not in ("127.0.0.1", "localhost"):
         print(f"局域网访问: http://<本机IP>:{args.http_port}  （绑定 {args.http_host}）")
     print("Ctrl+C 退出")
+
+    def _handle_shutdown(signum, frame):
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_shutdown)
+            except (ValueError, OSError):
+                pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

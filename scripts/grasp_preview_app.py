@@ -17,6 +17,7 @@
 """
 import json
 import os
+import re
 import sys
 import time
 
@@ -62,6 +63,37 @@ TAG_CACHE_PATH = os.path.join(ROOT, "dataset", "qr_observations", "qr_tag_cache.
 # 成功走完的关节解也存盘，作为后续 IK 的种子——控制器从当前关节迭代
 # 很容易陷进扭曲分支（J1 跳 88°那种），喂给它已验证的折叠构型就能找回。
 IK_SEED_CACHE = os.path.join(ROOT, "dataset", "qr_observations", "grasp_seed_cache.json")
+GRASP_LOG_DIR = os.path.join(ROOT, "logs", "grasp")
+
+
+def save_grasp_log(task_id, entries, header=None, result=None):
+    """把一次抓取任务的过程日志和结果写入 logs/grasp/，返回文件路径。"""
+    try:
+        os.makedirs(GRASP_LOG_DIR, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id or "task")).strip("_")[:40] or "task"
+        base = f"grasp_{time.strftime('%Y%m%d_%H%M%S')}_{safe}"
+        path = os.path.join(GRASP_LOG_DIR, base + ".log")
+        suffix = 1
+        while os.path.exists(path):
+            suffix += 1
+            path = os.path.join(GRASP_LOG_DIR, f"{base}_{suffix}.log")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("# 自动识别抓取任务日志\n")
+            handle.write(f"task_id: {task_id}\n")
+            handle.write(f"started_at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            for key, value in (header or {}).items():
+                handle.write(f"{key}: {value}\n")
+            if result is not None:
+                handle.write("result: " + json.dumps(result, ensure_ascii=False, default=str) + "\n")
+            handle.write("--- 过程日志 ---\n")
+            for line in entries:
+                handle.write(f"{line}\n")
+        return path
+    except Exception as exc:
+        print("grasp log save failed:", exc)
+        return None
+
+
 # 2026-12-11 操作员验证过的折叠构型族（肘部回折、J1≈0，从 +X 侧够 −X 侧目标）
 FOLDED_SEEDS = [[-1.0, 63.0, -120.0, -2.0, -58.0, 0.0],
                 [0.0, 70.0, -130.0, 0.0, -60.0, 0.0],
@@ -540,11 +572,32 @@ def main():
                                             else np.zeros((CANVAS_H, CANVAS_W, 3), np.uint8),
                                             STATE["lines"]))
                 cv2.waitKey(1)
+                preview_log = []
+
+                def preview_log_print(message):
+                    text = str(message)
+                    print(text)
+                    preview_log.append(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}")
+
+                preview_task_id = f"preview-{time.strftime('%Y%m%d_%H%M%S')}"
                 try:
-                    run_once(runtime, robot, config, do_grasp, print)
+                    ok = bool(run_once(runtime, robot, config, do_grasp, preview_log_print))
+                    if do_grasp:
+                        save_grasp_log(
+                            preview_task_id, preview_log,
+                            header={"source": "grasp_preview_app", "config": CONFIG_PATH},
+                            result={"success": ok},
+                        )
                 except Exception as exc:  # 单次失败不影响界面
                     print("run failed:", exc)
+                    preview_log.append(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] run failed: {exc}")
                     STATE["lines"] = [f"run failed: {exc}"]
+                    if do_grasp:
+                        save_grasp_log(
+                            preview_task_id, preview_log,
+                            header={"source": "grasp_preview_app", "config": CONFIG_PATH},
+                            result={"success": False, "error": str(exc)},
+                        )
                 finally:
                     STATE["busy"] = False
 

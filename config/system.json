@@ -31,8 +31,7 @@
     "temporal_filter_delta": 20
   },
   "gripper": {
-    "open_duration_s": 1.0,
-    "close_duration_s": 1.0
+    "feedback_timeout_s": 5.0
   },
   "control_udp": {
     "enabled": true,

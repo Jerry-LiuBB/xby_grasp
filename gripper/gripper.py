@@ -1,15 +1,20 @@
 """夹爪控制：走手动接口 UDP 上报的夹爪指令。
 
-机械臂手动接口需求V2 把夹爪从 CAN 速度模式舵机改成「控制接口」的字节指令：
-0x1 张开 / 0x2 闭合 / 0x3 停止。现场电脑无法使用 CAN 时，这些指令以 UDP
-JSON 上报给客户控制器，由控制器驱动夹爪。协议没有位置/限位反馈，开合行程
-仍按时间估算，到时后自动补发停止，避免电机堵转。
+机械臂手动接口需求V3 把夹爪字节指令定义为：
+0x1 张开 / 0x2 闭合 / 0x3 停止；0x3B7 反馈帧增加到位状态：
+0x4 张开到位 / 0x5 闭合到位。
+
+开合不再使用固定延时后补发停止，而是发送张开/闭合指令后等待对应到位反馈；
+等待超时则补发停止并返回 False。
 """
 
 import time
 from typing import Any, Dict, Optional
 
 from config.config import CONTROL_UDP_CONFIG, GRIPPER_CONFIG
+
+GRIPPER_OPEN_REACHED = 4
+GRIPPER_CLOSE_REACHED = 5
 
 
 class Gripper:
@@ -37,18 +42,27 @@ class Gripper:
                 pass
 
     def open(self) -> bool:
-        return self._cycle("open", self.config["open_duration_s"])
+        return self._move("open", GRIPPER_OPEN_REACHED)
 
     def close(self) -> bool:
-        return self._cycle("close", self.config["close_duration_s"])
+        return self._move("close", GRIPPER_CLOSE_REACHED)
 
-    def _cycle(self, command: str, duration_s: float) -> bool:
+    def _move(self, command: str, reached_code: int) -> bool:
         if self.device is None:
             raise RuntimeError("gripper is not connected")
+        timeout_s = max(0.0, float(self.config.get("feedback_timeout_s", 5.0)))
+        started = time.monotonic()
         self.device.set_gripper(command)
-        time.sleep(max(0.0, float(duration_s)))
-        self.device.set_gripper("stop")
-        return True
+        reached = bool(self.device.wait_for_gripper_state(
+            (reached_code,), timeout_s=timeout_s, since=started,
+        ))
+        if not reached:
+            # 未收到到位反馈时不能一直保持张开/闭合指令，超时后补发停止。
+            try:
+                self.device.set_gripper("stop")
+            except Exception:
+                pass
+        return reached
 
     def stop(self) -> bool:
         if self.device is None:

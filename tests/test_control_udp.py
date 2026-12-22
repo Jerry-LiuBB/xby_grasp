@@ -1,8 +1,8 @@
 """夹爪/灯光 UDP2CAN 上报通道单元测试。"""
 from pathlib import Path
 import sys
+import time
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -110,24 +110,35 @@ class ControlUdpDeviceTests(unittest.TestCase):
             device.set_gripper("spin")
         device.disconnect()
 
-    def test_gripper_cycle_sends_open_then_stop(self):
+    def test_wait_for_gripper_state_uses_fresh_feedback(self):
         sock = FakeSocket()
         device = ControlUdpDevice(dict(BASE_CONFIG), socket_factory=lambda: sock)
         device.connect()
-        gripper = Gripper(device)
-        with mock.patch.dict(gripper.config, {"open_duration_s": 0.0}):
-            self.assertTrue(gripper.open())
-        self.assertEqual([frame[5] for frame in frames(sock)[-2:]], [1, 3])
+        started = time.monotonic()
+        self.assertFalse(device.wait_for_gripper_state((4,), timeout_s=0.02, since=started))
+        device._last_feedback = {"gripper": 4, "gripper_state": "open_reached"}
+        device._feedback_at = started - 1.0  # 旧反馈，不能算本次到位
+        self.assertFalse(device.wait_for_gripper_state((4,), timeout_s=0.02, since=started))
+        device._feedback_at = time.monotonic()  # 新反馈
+        self.assertTrue(device.wait_for_gripper_state((4,), timeout_s=0.02, since=started))
         device.disconnect()
 
     def test_feedback_frame_is_decoded(self):
         device = ControlUdpDevice(dict(BASE_CONFIG), socket_factory=FakeSocket)
-        # 0x3B7 反馈：gripper=2 light=1
+        # 0x3B7 反馈：gripper=2（闭合中） light=1
         datagram = encode_frame(STANDARD_FRAME, 0x3B7, bytes([2, 1, 0, 0, 0, 0, 0, 0]))
         feedback = device.decode_datagram(datagram)
         self.assertEqual(feedback["can_id"], 0x3B7)
         self.assertEqual(feedback["gripper"], 2)
+        self.assertEqual(feedback["gripper_state"], "closing")
         self.assertEqual(feedback["light"], 1)
+
+        # V3 到位反馈：0x4 张开到位 / 0x5 闭合到位
+        for code, state in ((4, "open_reached"), (5, "close_reached")):
+            datagram = encode_frame(STANDARD_FRAME, 0x3B7, bytes([code, 0, 0, 0, 0, 0, 0, 0]))
+            feedback = device.decode_datagram(datagram)
+            self.assertEqual(feedback["gripper"], code)
+            self.assertEqual(feedback["gripper_state"], state)
 
     def test_feedback_sticky_datagrams_are_split(self):
         device = ControlUdpDevice(dict(BASE_CONFIG), socket_factory=FakeSocket)
@@ -146,10 +157,12 @@ class ControlUdpDeviceTests(unittest.TestCase):
 
 
 class FakeControlDevice:
-    def __init__(self):
+    def __init__(self, reached=True):
         self.calls = []
         self.lights = []
         self.connected = False
+        self.reached = reached
+        self.wait_calls = []
 
     def connect(self):
         self.connected = True
@@ -166,20 +179,33 @@ class FakeControlDevice:
         self.lights.append(on)
         return True
 
+    def wait_for_gripper_state(self, target_codes, timeout_s=5.0, since=None):
+        self.wait_calls.append((tuple(target_codes), timeout_s, since))
+        return self.reached
+
     def get_feedback(self):
-        return {"gripper": 3, "light": 0}
+        return {"gripper": 5, "gripper_state": "close_reached", "light": 0}
 
 
 class GripperTests(unittest.TestCase):
-    def test_open_close_send_codes_then_stop(self):
-        device = FakeControlDevice()
+    def test_open_close_wait_for_in_place_feedback(self):
+        device = FakeControlDevice(reached=True)
         gripper = Gripper(device)
-        gripper.config.update(open_duration_s=0.01, close_duration_s=0.01)
+        gripper.config["feedback_timeout_s"] = 2.0
         self.assertTrue(gripper.connect())
         self.assertTrue(gripper.open())
         self.assertTrue(gripper.close())
-        self.assertEqual(device.calls, ["open", "stop", "close", "stop"])
-        self.assertEqual(gripper.get_feedback()["gripper"], 3)
+        self.assertEqual(device.calls, ["open", "close"])
+        self.assertEqual([item[0] for item in device.wait_calls], [(4,), (5,)])
+        self.assertEqual([item[1] for item in device.wait_calls], [2.0, 2.0])
+        self.assertEqual(gripper.get_feedback()["gripper_state"], "close_reached")
+
+    def test_timeout_sends_stop_and_returns_false(self):
+        device = FakeControlDevice(reached=False)
+        gripper = Gripper(device)
+        gripper.config["feedback_timeout_s"] = 0.01
+        self.assertFalse(gripper.open())
+        self.assertEqual(device.calls, ["open", "stop"])
 
     def test_missing_device_fails_closed(self):
         gripper = Gripper()

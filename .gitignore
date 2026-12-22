@@ -15,6 +15,7 @@ __pycache__/
 /dataset/val.json
 /dataset/test.json
 /dataset/qr_observations/
+/logs/
 /config/qr_grasp.local.json
 /config/*.bak
 

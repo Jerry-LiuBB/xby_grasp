@@ -59,6 +59,14 @@ class TopicFactory:
         return f"{self.prefix}/up/manual/joint/jog/response"
 
     @property
+    def manual_gripper_request(self) -> str:
+        return f"{self.prefix}/down/manual/gripper/request"
+
+    @property
+    def manual_gripper_response(self) -> str:
+        return f"{self.prefix}/up/manual/gripper/response"
+
+    @property
     def sample_can_request(self) -> str:
         return f"{self.prefix}/down/sample_can/request"
 

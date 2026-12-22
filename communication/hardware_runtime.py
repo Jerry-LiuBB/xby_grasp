@@ -853,6 +853,66 @@ class HardwareRecognitionRuntime:
     def set_config(self, updates: Dict[str, Any]):
         return self.module_config.apply(updates)
 
+    def gripper_control(self, action: Any) -> Dict[str, Any]:
+        """手动模式下直接控制夹爪张开/闭合/停止（不依赖自动抓取任务）。"""
+        error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
+        if error:
+            return error
+        if self.current_task_id is not None or self.system_state in ("manual_moving", "manual_jogging"):
+            return {
+                "accepted": False,
+                "code": "motion_active",
+                "mode": self.operation_mode,
+                "message": "wait for the current motion to finish before operating the gripper",
+            }
+        command = str(action or "").strip().lower()
+        if command not in ("open", "close", "stop"):
+            return {
+                "accepted": False,
+                "code": "invalid_gripper_action",
+                "mode": self.operation_mode,
+                "message": "action must be one of: open, close, stop",
+            }
+        if not self._gripper_connected or self._gripper is None:
+            if self._ensure_gripper():
+                try:
+                    self._gripper_connected = bool(self._gripper.connect())
+                except Exception as exc:
+                    self._device_errors["gripper"] = str(exc)
+            if not self._gripper_connected:
+                reason = self._device_errors.get(
+                    "gripper", self._device_errors.get("control_udp", "gripper UDP channel unavailable")
+                )
+                return {
+                    "accepted": False,
+                    "code": "device_not_connected",
+                    "mode": self.operation_mode,
+                    "message": reason,
+                }
+        try:
+            ok = bool(getattr(self._gripper, command)())
+        except Exception as exc:
+            return {
+                "accepted": False,
+                "code": "gripper_error",
+                "mode": self.operation_mode,
+                "message": str(exc),
+            }
+        if not ok:
+            return {
+                "accepted": False,
+                "code": "gripper_failed",
+                "mode": self.operation_mode,
+                "message": f"gripper {command} command failed",
+            }
+        return {
+            "accepted": True,
+            "code": "ok",
+            "mode": self.operation_mode,
+            "action": command,
+            "gripper_result": {"open": "opened", "close": "closed", "stop": "stopped"}[command],
+        }
+
     def light_control(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         error, changes = validate_light_command(payload, supports_brightness=False)
         if error:

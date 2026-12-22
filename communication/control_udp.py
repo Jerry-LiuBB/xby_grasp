@@ -10,15 +10,18 @@
 * Byte 1~4   CAN ID（32 位大端，标准帧高 21 位为 0）
 * Byte 5~12  原始 CAN 数据场 ``DATA[0..7]``（不足 8 字节尾部补 0）
 
-夹爪/灯光控制帧沿用机械臂手动接口需求V2 的字节语义：
+夹爪/灯光控制帧沿用机械臂手动接口需求V3 的字节语义：
 
-* ``DATA[0]``：夹爪 0 无效 / 1 张开 / 2 闭合 / 3 停止
+* ``DATA[0]``：夹爪控制 0 无效 / 1 张开 / 2 闭合 / 3 停止
 * ``DATA[1]``：灯光 0 关闭 / 1 打开
 * ``DATA[2..7]``：预留 0
 
+``0x3B7`` 反馈帧 ``DATA[0]``：0 无效 / 1 张开中 / 2 闭合中 / 3 停止 /
+4 张开到位 / 5 闭合到位；``DATA[1]`` 为灯光反馈。
+
 发送时机：连接即上报、指令变化立即补发、默认 20 ms 周期重发（与原 CAN 控制帧
-一致）、断开补发停止。``0x3B7`` 反馈帧由网关以同样的 13 字节格式回传，
-``local_port`` 非 0 时接收并解析（支持单个数据报携带 N × 13 字节的粘包）。
+一致）、断开补发停止。反馈帧由网关以同样的 13 字节格式回传，接收线程持续解析
+（支持单个数据报携带 N × 13 字节的粘包），并支持等待夹爪到位反馈。
 """
 
 import socket
@@ -29,6 +32,19 @@ from typing import Any, Dict, List, Optional, Tuple
 FRAME_LEN = 13
 STANDARD_FRAME = 0x08
 EXTENDED_FRAME = 0x88
+GRIPPER_STATE_OPEN = 1
+GRIPPER_STATE_CLOSE = 2
+GRIPPER_STATE_STOP = 3
+GRIPPER_STATE_OPEN_REACHED = 4
+GRIPPER_STATE_CLOSE_REACHED = 5
+GRIPPER_FEEDBACK_STATES = {
+    0: "invalid",
+    1: "opening",
+    2: "closing",
+    3: "stopped",
+    4: "open_reached",
+    5: "close_reached",
+}
 
 
 def encode_frame(frame_info: int, can_id: int, data: bytes) -> bytes:
@@ -58,6 +74,7 @@ class ControlUdpDevice:
         self._socket = None
         self._connected = False
         self._lock = threading.RLock()
+        self._feedback_cond = threading.Condition(self._lock)
         self._stop_event = threading.Event()
         self._sender: Optional[threading.Thread] = None
         self._receiver: Optional[threading.Thread] = None
@@ -84,7 +101,7 @@ class ControlUdpDevice:
                 self._socket.bind(("0.0.0.0", local_port))
             self._socket.settimeout(float(self.config.get("receive_timeout_s", 0.1)))
             self._stop_event.clear()
-            if local_port:
+            if hasattr(self._socket, "recvfrom"):
                 self._receiver = threading.Thread(
                     target=self._receive_loop, name="control-udp-rx", daemon=True
                 )
@@ -113,6 +130,8 @@ class ControlUdpDevice:
                     thread.join(timeout=1.0)
             self._sender = None
             self._receiver = None
+            with self._feedback_cond:
+                self._feedback_cond.notify_all()
             sock, self._socket = self._socket, None
             if sock is not None:
                 try:
@@ -208,8 +227,10 @@ class ControlUdpDevice:
                 break
             feedback = self.decode_datagram(data)
             if feedback is not None:
-                self._last_feedback = feedback
-                self._feedback_at = time.monotonic()
+                with self._feedback_cond:
+                    self._last_feedback = feedback
+                    self._feedback_at = time.monotonic()
+                    self._feedback_cond.notify_all()
 
     def decode_datagram(self, data: bytes) -> Optional[Dict[str, Any]]:
         """解析网关回传的 UDP2CAN 数据报，优先取 feedback_id 帧。"""
@@ -223,6 +244,7 @@ class ControlUdpDevice:
                     "can_id": can_id,
                     "frame": "extended" if frame_info & 0x80 else "standard",
                     "gripper": payload[0],
+                    "gripper_state": GRIPPER_FEEDBACK_STATES.get(payload[0], "unknown"),
                     "light": payload[1],
                     "data_hex": payload.hex(" "),
                 }
@@ -234,12 +256,43 @@ class ControlUdpDevice:
         }
 
     def get_feedback(self) -> Optional[Dict[str, Any]]:
-        if self._last_feedback is None:
-            return None
-        feedback = dict(self._last_feedback)
-        if self._feedback_at is not None:
-            feedback["age_s"] = round(time.monotonic() - self._feedback_at, 3)
-        return feedback
+        with self._feedback_cond:
+            if self._last_feedback is None:
+                return None
+            feedback = dict(self._last_feedback)
+            if self._feedback_at is not None:
+                feedback["age_s"] = round(time.monotonic() - self._feedback_at, 3)
+            return feedback
+
+    def wait_for_gripper_state(self, target_codes, timeout_s: float = 5.0, since: Optional[float] = None) -> bool:
+        """等待夹爪反馈进入目标状态（V3：4 张开到位 / 5 闭合到位）。
+
+        ``since`` 为单调时间戳；只有在此之后收到的反馈才有效，避免上一次动作的
+        残留反馈被误判为本次到位。
+        """
+        if isinstance(target_codes, int):
+            targets = {target_codes}
+        else:
+            targets = {int(code) for code in target_codes}
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._feedback_cond:
+            while True:
+                feedback = self._last_feedback
+                if (
+                    feedback is not None
+                    and feedback.get("gripper") in targets
+                    and (
+                        since is None
+                        or (self._feedback_at is not None and self._feedback_at >= since)
+                    )
+                ):
+                    return True
+                if not self._connected:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._feedback_cond.wait(min(remaining, 0.05))
 
     @property
     def connected(self) -> bool:

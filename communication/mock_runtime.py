@@ -33,6 +33,7 @@ class MockRecognitionRuntime:
         self.current_joints = [0.0] * int(self.mode_config["manual_joint_count"])
         self.last_manual_motion: Optional[Dict[str, Any]] = None
         self.sample_can_state = {"online": False, "state": "mock", "busy": False, "last_action": None}
+        self.gripper_state = {"online": False, "state": "mock", "fault": False, "last_action": None}
         self.light_state = {
             "online": False,
             "state": "mock",
@@ -154,6 +155,28 @@ class MockRecognitionRuntime:
             "current_joints": list(self.current_joints),
         }
 
+    def gripper_control(self, action: Any) -> Dict[str, Any]:
+        error = validate_manual_motion_allowed(self.operation_mode, self.system_state)
+        if error:
+            return error
+        command = str(action or "").strip().lower()
+        if command not in ("open", "close", "stop"):
+            return {
+                "accepted": False,
+                "code": "invalid_gripper_action",
+                "mode": self.operation_mode,
+                "message": "action must be one of: open, close, stop",
+            }
+        with self._lock:
+            self.gripper_state["last_action"] = command
+        return {
+            "accepted": True,
+            "code": "ok",
+            "mode": self.operation_mode,
+            "action": command,
+            "gripper_result": {"open": "opened", "close": "closed", "stop": "stopped"}[command],
+        }
+
     def sample_can(self, action, timeout_ms=None):
         if self.system_state == "emergency_stop":
             return {"accepted": False, "code": "emergency_stop", "message": "reset the system first"}
@@ -272,7 +295,7 @@ class MockRecognitionRuntime:
                     "motion_state": "mock",
                     "fault": False,
                 },
-                "gripper": {"online": False, "state": "mock", "fault": False},
+                "gripper": dict(self.gripper_state),
                 "sample_can": dict(self.sample_can_state),
             },
             "algorithms": {

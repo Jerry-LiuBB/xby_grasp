@@ -182,6 +182,12 @@ class TargetRecognitionMqttService:
                 # 重复的拨杆状态只回执，不再重复读取位姿并发布 retained 状态，
                 # 否则 10~20 Hz 的重发会把回调线程压垮。
                 self.publish_status(retain=True)
+        elif topic == self.topics.manual_gripper_request:
+            payload = self.runtime.gripper_control(
+                request.payload.get("action", request.payload.get("command"))
+            )
+            self.publish(self.topics.manual_gripper_response, response_envelope(request, payload), qos=1)
+            self.publish_status(retain=True)
         elif topic == self.topics.sample_can_request:
             # The pulse lasts up to 3 s.  Run it in a worker so stop and
             # emergency_stop messages can still be processed by paho.

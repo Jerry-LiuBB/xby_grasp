@@ -520,13 +520,35 @@ class QRPreviewRuntime(QRRecognitionRuntime):
         started = time.monotonic()
         task_id = request.get("task_id", f"qr-{time.time_ns()}")
         task_type = request.get("task_type", "grasp" if do_grasp else "recognize")
-        if not self._task_lock.acquire(blocking=False):
-            return self._task_failed(task_id, task_type, started, "task_busy", "Another QR task is active")
+        log_enabled = bool(do_grasp and request.get("task_type") != "recognize")
         lines = []
+        log_entries = []
+
+        def stamp(message):
+            return f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}"
 
         def log(message):
-            lines.append(str(message))
-            LOGGER.info("[grasp_preview] %s", message)
+            text = str(message)
+            lines.append(text)
+            log_entries.append(stamp(text))
+            LOGGER.info("[grasp_preview] %s", text)
+
+        header = {
+            "source": "mqtt_qr_preview",
+            "task_type": task_type,
+            "target_id": request.get("target_id") or ag.TARGET_ID,
+            "config": os.path.abspath(self.qr_config_path),
+            "calibration_version": self.qr_config.get("calibration_version"),
+        }
+
+        def finish(result):
+            if log_enabled:
+                gp.save_grasp_log(task_id, log_entries, header=header, result=result)
+            return result
+
+        if not self._task_lock.acquire(blocking=False):
+            log_entries.append(stamp("Another QR task is active"))
+            return finish(self._task_failed(task_id, task_type, started, "task_busy", "Another QR task is active"))
 
         previous_target = ag.TARGET_ID
         try:
@@ -538,17 +560,45 @@ class QRPreviewRuntime(QRRecognitionRuntime):
                 if requested_target not in self.qr_config["cans"]:
                     raise ValueError(f"unknown_target_id: {requested_target}")
                 ag.TARGET_ID = requested_target
+            header["target_id"] = ag.TARGET_ID
             do_grasp = bool(do_grasp and request.get("task_type") != "recognize")
             try:
                 sdk_tcp_transform(self.qr_config)
             except ValueError as exc:
-                return self._task_failed(task_id, task_type, started, "invalid_tool_frame",
-                                         f"{os.path.abspath(self.qr_config_path)} — {exc}")
+                return finish(self._task_failed(
+                    task_id, task_type, started, "invalid_tool_frame",
+                    f"{os.path.abspath(self.qr_config_path)} — {exc}",
+                ))
             self.current_task_id = task_id
             self.system_state = "running"
             # grasp_preview_app.annotate() projects onto the snapshot frame using
             # these cached intrinsics; the interactive app loads them in main().
             gp.load_calibration(self)
+
+            if do_grasp:
+                if not self._gripper_connected:
+                    if self._ensure_gripper():
+                        try:
+                            self._gripper_connected = bool(self._gripper.connect())
+                        except Exception as exc:
+                            log(f"gripper reconnect failed: {exc}")
+                    if not self._gripper_connected:
+                        reason = self._device_errors.get(
+                            "gripper", self._device_errors.get("control_udp", "gripper not connected")
+                        )
+                        return finish(self._task_failed(
+                            task_id, task_type, started, "gripper_not_initialized",
+                            f"gripper UDP channel unavailable: {reason}",
+                        ))
+                try:
+                    if not self._gripper.open():
+                        return finish(self._task_failed(
+                            task_id, task_type, started, "gripper_open_failed",
+                            "gripper open command failed",
+                        ))
+                except Exception as exc:
+                    log(f"gripper open failed: {exc}")
+                    return finish(self._task_failed(task_id, task_type, started, "gripper_open_failed", str(exc)))
 
             ok = bool(gp.run_once(_PreviewObserver(self), self._robot, self.qr_config, do_grasp, log))
             closed = False
@@ -556,14 +606,17 @@ class QRPreviewRuntime(QRRecognitionRuntime):
                 if self._gripper_connected:
                     try:
                         closed = bool(self._gripper.close())
-                    except Exception:
+                        if not closed:
+                            log("gripper close returned false")
+                    except Exception as exc:
+                        log(f"gripper close failed: {exc}")
                         closed = False
                 else:
                     log("gripper not connected; skip close")
             if not ok:
                 detail = "; ".join(lines[-3:]) if lines else "pipeline aborted"
-                return self._task_failed(task_id, task_type, started, "qr_task_failed", detail)
-            return {
+                return finish(self._task_failed(task_id, task_type, started, "qr_task_failed", detail))
+            return finish({
                 "task_id": task_id,
                 "task_type": task_type,
                 "status": "completed",
@@ -575,15 +628,16 @@ class QRPreviewRuntime(QRRecognitionRuntime):
                     "robot_result": "completed",
                     "gripper_result": "closed" if closed else "not_closed",
                 },
-            }
+            })
         except Exception as exc:
             reason = str(exc)
+            log_entries.append(stamp(f"exception: {reason}"))
             if do_grasp and self.current_task_id:
                 try:
                     self._interrupt(reason)
                 except Exception:
                     pass
-            return self._task_failed(task_id, task_type, started, reason, reason)
+            return finish(self._task_failed(task_id, task_type, started, reason, reason))
         finally:
             ag.TARGET_ID = previous_target
             self.current_task_id = None

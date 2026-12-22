@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import signal
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -54,7 +55,21 @@ def main() -> None:
     config.update({"host": args.host, "port": args.port, "module_id": args.module_id})
     runtime = build_runtime(args)
     service = TargetRecognitionMqttService(config, runtime=runtime)
-    service.serve_forever()
+
+    def _handle_shutdown(signum, frame):
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_shutdown)
+            except (ValueError, OSError):
+                pass
+    try:
+        service.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
