@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -105,6 +106,21 @@ class Bench:
             self.camera = None
 
 
+def _close_window(win):
+    try:
+        cv2.destroyWindow(win)
+        cv2.waitKey(1)
+    except Exception:
+        pass
+
+
+def _window_visible(win):
+    try:
+        return cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) >= 1
+    except Exception:
+        return False
+
+
 def capture_loop(bench, payload, save_dir, single=False):
     """实时预览二维码；S/Enter 采集一帧，D 完成，Q 取消。"""
     config = bench.config
@@ -113,26 +129,51 @@ def capture_loop(bench, payload, save_dir, single=False):
     win = f"QR Calibration - {payload}"
     cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
     print("S/Enter 采集当前姿态，D 完成，Q 取消；采集前请松开拨杆并等机械臂停稳。")
+    last_error = None
+    shown = False
     while True:
-        before = read_robot_pose(bench.robot, config)
-        color, depth, _ = bench.camera.get_frames()
-        after = read_robot_pose(bench.robot, config)
-        if color is None or depth is None:
+        if shown and not _window_visible(win):
+            print("采集窗口已关闭。")
+            return samples, False
+        try:
+            before = read_robot_pose(bench.robot, config)
+            color, depth, _ = bench.camera.get_frames()
+            after = read_robot_pose(bench.robot, config)
+            if color is None or depth is None:
+                time.sleep(0.02)
+                continue
+            detections = bench.detector.detect(
+                color, bench.calibration["camera_matrix"], bench.calibration["distortion_coefficients"],
+                depth, bench.camera.get_depth_scale(),
+                distortion_model=bench.calibration.get("distortion_model"))
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            if message != last_error:
+                print(f"当前帧读取失败，稍后重试：{message}")
+                last_error = message
+            time.sleep(0.1)
             continue
-        detections = bench.detector.detect(
-            color, bench.calibration["camera_matrix"], bench.calibration["distortion_coefficients"],
-            depth, bench.camera.get_depth_scale(),
-            distortion_model=bench.calibration.get("distortion_model"))
+        last_error = None
         display = bench.detector.draw(color, detections, bench.calibration["camera_matrix"])
         cv2.putText(display, f"{payload} samples={len(samples)}  S=save D=done Q=quit",
                     (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        cv2.imshow(win, display)
-        key = cv2.waitKey(1) & 0xFF
+        try:
+            cv2.imshow(win, display)
+            shown = True
+            key = cv2.waitKey(1) & 0xFF
+        except cv2.error as exc:
+            print(f"预览窗口异常关闭：{exc}")
+            _close_window(win)
+            return samples, False
+        if not _window_visible(win) and key not in (ord("q"), ord("Q"), 27, ord("d"), ord("D")):
+            print("采集窗口已关闭。")
+            _close_window(win)
+            return samples, False
         if key in (ord("q"), ord("Q"), 27):
-            cv2.destroyWindow(win)
+            _close_window(win)
             return samples, False
         if key in (ord("d"), ord("D")):
-            cv2.destroyWindow(win)
+            _close_window(win)
             return samples, True
         if key in (13, 10, ord("s"), ord("S")):
             try:
@@ -156,7 +197,7 @@ def capture_loop(bench, payload, save_dir, single=False):
                 samples.append(observation)
                 print(f"已采集 {len(samples)} 个样本：{path}")
                 if single:
-                    cv2.destroyWindow(win)
+                    _close_window(win)
                     return samples, True
             except (ValueError, KeyError) as exc:
                 print("未采集：", exc)

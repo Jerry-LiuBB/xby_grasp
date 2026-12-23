@@ -170,7 +170,7 @@ class RealSenseCamera:
         if not self._initialized:
             raise RuntimeError("Camera not initialized")
 
-        frames = self.pipeline.wait_for_frames()
+        frames = self.pipeline.wait_for_frames(5000)
         aligned_frames = self.align.process(frames)
 
         depth_frame = aligned_frames.get_depth_frame()

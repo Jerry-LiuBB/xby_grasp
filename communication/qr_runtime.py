@@ -592,9 +592,15 @@ class QRPreviewRuntime(QRRecognitionRuntime):
                         ))
                 try:
                     if not self._gripper.open():
+                        feedback = None
+                        try:
+                            feedback = self._gripper.get_feedback()
+                        except Exception:
+                            pass
+                        detail = f"gripper open command failed (feedback={feedback})"
+                        log(detail)
                         return finish(self._task_failed(
-                            task_id, task_type, started, "gripper_open_failed",
-                            "gripper open command failed",
+                            task_id, task_type, started, "gripper_open_failed", detail,
                         ))
                 except Exception as exc:
                     log(f"gripper open failed: {exc}")

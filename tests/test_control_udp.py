@@ -157,12 +157,13 @@ class ControlUdpDeviceTests(unittest.TestCase):
 
 
 class FakeControlDevice:
-    def __init__(self, reached=True):
+    def __init__(self, reached=True, initial_feedback=0):
         self.calls = []
         self.lights = []
         self.connected = False
         self.reached = reached
         self.wait_calls = []
+        self.feedback_code = initial_feedback
 
     def connect(self):
         self.connected = True
@@ -181,10 +182,17 @@ class FakeControlDevice:
 
     def wait_for_gripper_state(self, target_codes, timeout_s=5.0, since=None):
         self.wait_calls.append((tuple(target_codes), timeout_s, since))
+        if self.reached:
+            self.feedback_code = int(target_codes[0])
         return self.reached
 
     def get_feedback(self):
-        return {"gripper": 5, "gripper_state": "close_reached", "light": 0}
+        states = {4: "open_reached", 5: "close_reached"}
+        return {
+            "gripper": self.feedback_code,
+            "gripper_state": states.get(self.feedback_code, "unknown"),
+            "light": 0,
+        }
 
 
 class GripperTests(unittest.TestCase):
@@ -206,6 +214,13 @@ class GripperTests(unittest.TestCase):
         gripper.config["feedback_timeout_s"] = 0.01
         self.assertFalse(gripper.open())
         self.assertEqual(device.calls, ["open", "stop"])
+
+    def test_already_in_place_does_not_wait_for_new_feedback(self):
+        device = FakeControlDevice(reached=True, initial_feedback=4)
+        gripper = Gripper(device)
+        self.assertTrue(gripper.open())
+        self.assertEqual(device.calls, ["open"])
+        self.assertEqual(device.wait_calls, [])
 
     def test_missing_device_fails_closed(self):
         gripper = Gripper()

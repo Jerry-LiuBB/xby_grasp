@@ -8,11 +8,13 @@
 等待超时则补发停止并返回 False。
 """
 
+import logging
 import time
 from typing import Any, Dict, Optional
 
 from config.config import CONTROL_UDP_CONFIG, GRIPPER_CONFIG
 
+LOGGER = logging.getLogger(__name__)
 GRIPPER_OPEN_REACHED = 4
 GRIPPER_CLOSE_REACHED = 5
 
@@ -50,6 +52,18 @@ class Gripper:
     def _move(self, command: str, reached_code: int) -> bool:
         if self.device is None:
             raise RuntimeError("gripper is not connected")
+        # 控制器反馈可能只在状态变化时上报：若夹爪已经处于目标到位状态
+        #（例如自动抓取前夹爪本来就是张开的），发送指令后不会产生新的
+        # 到位反馈，此时直接按已有反馈判定，不再空等到超时。
+        current = self.get_feedback() or {}
+        already_reached = current.get("gripper") == reached_code
+        LOGGER.info(
+            "gripper %s: feedback_before=%s target=%s already_reached=%s",
+            command, current or None, reached_code, already_reached,
+        )
+        if already_reached:
+            self.device.set_gripper(command)
+            return True
         timeout_s = max(0.0, float(self.config.get("feedback_timeout_s", 5.0)))
         started = time.monotonic()
         self.device.set_gripper(command)
@@ -57,11 +71,19 @@ class Gripper:
             (reached_code,), timeout_s=timeout_s, since=started,
         ))
         if not reached:
+            latest = self.get_feedback() or {}
+            LOGGER.warning(
+                "gripper %s timeout after %.1fs: feedback_after=%s target=%s",
+                command, timeout_s, latest or None, reached_code,
+            )
             # 未收到到位反馈时不能一直保持张开/闭合指令，超时后补发停止。
             try:
                 self.device.set_gripper("stop")
             except Exception:
                 pass
+        else:
+            LOGGER.info("gripper %s reached in %.2fs: feedback=%s",
+                        command, time.monotonic() - started, self.get_feedback())
         return reached
 
     def stop(self) -> bool:
